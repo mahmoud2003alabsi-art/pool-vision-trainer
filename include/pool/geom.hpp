@@ -53,6 +53,13 @@ struct TableSpec {
     double pocketR = 22;
     std::vector<Pocket> pockets;
     static TableSpec standard();  // 6 pockets: 4 corners + 2 side midpoints
+
+    // standard() resized to (w, h): the six pocket anchors are re-laid out
+    // for the new field, so a custom logical size never keeps pockets at the
+    // 900x450 positions. Ball/pocket RADII stay at the standard values — the
+    // logical field is a projection target, not a different physical table
+    // (same convention as the live overlay's rebuildTable()).
+    static TableSpec make(double w, double h);
 };
 
 // ----- helpers -----------------------------------------------------------

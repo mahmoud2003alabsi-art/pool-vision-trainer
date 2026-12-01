@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -252,6 +253,84 @@ inline bool drag(const Metrics& m, State& s, std::vector<Tab>& tabs,
     return false;
 }
 
+// ---- settings mirrors: the Args <-> menu glue ---------------------------
+// The menu model only understands float*/bool*/int*, while the overlay's real
+// configuration is doubles and ints, so every tunable has a float MIRROR. Both
+// directions of that copy live here — platform free, therefore unit-testable —
+// because their ORDER is the whole bug class: pulling the mirrors from the
+// arguments AFTER the mouse has been read throws the drag away, and pushing the
+// stale mirrors back into the arguments makes every slider inert (which is
+// exactly what the overlay used to do).
+struct Tuning {
+    float ballR = 0;                 // px, 0 = auto
+    float tolS = 0.20f, tolV = 0.30f;  // dominant-surface match windows
+    float rx0 = 0, ry0 = 0, rx1 = 1, ry1 = 1;  // manual rect, client fractions
+    float fps = 12, rails = 2, shots = 1;
+    float tableW = 900, tableH = 530;  // logical field
+};
+
+// The argument side: what the analysis loop actually reads.
+struct TuningArgs {
+    double ballR = 0;
+    double feltTolS = 0.20, feltTolV = 0.30;
+    double rectX0 = 0, rectY0 = 0, rectX1 = 1, rectY1 = 1;
+    int fps = 12, rails = 2, shots = 1;
+    double tw = 900, th = 530;
+};
+
+// Arguments -> mirrors. Call BEFORE reading mouse input, so hotkey/ini changes
+// made since the last frame show up in the panel.
+inline void syncTuning(Tuning& m, const TuningArgs& a) {
+    m.ballR = static_cast<float>(a.ballR);
+    m.tolS = static_cast<float>(a.feltTolS);
+    m.tolV = static_cast<float>(a.feltTolV);
+    m.rx0 = static_cast<float>(a.rectX0);
+    m.ry0 = static_cast<float>(a.rectY0);
+    m.rx1 = static_cast<float>(a.rectX1);
+    m.ry1 = static_cast<float>(a.rectY1);
+    m.fps = static_cast<float>(a.fps);
+    m.rails = static_cast<float>(a.rails);
+    m.shots = static_cast<float>(a.shots);
+    m.tableW = static_cast<float>(a.tw);
+    m.tableH = static_cast<float>(a.th);
+}
+
+// Mirrors -> arguments. Call AFTER the input block. Returns true when the
+// logical table size changed, which means the caller must rebuild its
+// TableSpec (pockets included) before the next analysis frame.
+inline bool applyTuning(const Tuning& m, TuningArgs& a) {
+    // Tolerance, not !=: the mirrors are float and the args are double, so an
+    // exact comparison reports a change on EVERY frame for a size that float
+    // cannot represent (e.g. --table 900.5x530.25), rebuilding the TableSpec
+    // in a hot loop. 1e-3 is far below the slider's resolution.
+    const bool tableChanged = std::fabs(a.tw - m.tableW) > 1e-3 ||
+                              std::fabs(a.th - m.tableH) > 1e-3;
+    a.ballR = m.ballR;
+    a.feltTolS = m.tolS;
+    a.feltTolV = m.tolV;
+    a.rectX0 = m.rx0;
+    a.rectY0 = m.ry0;
+    a.rectX1 = m.rx1;
+    a.rectY1 = m.ry1;
+    a.fps = static_cast<int>(m.fps);
+    a.rails = static_cast<int>(m.rails);
+    a.shots = static_cast<int>(m.shots);
+    a.tw = m.tableW;
+    a.th = m.tableH;
+    return tableChanged;
+}
+
+// The TABLE tab's preset combo, as logical field sizes. Index 0 is 8 Ball
+// Pool's felt aspect; anything out of range falls back to it.
+inline void presetSize(int preset, float& w, float& h) {
+    switch (preset) {
+        case 1: w = 1000; h = 500; break;   // generic 2:1
+        case 2: w = 800;  h = 400; break;   // compact
+        case 3: w = 1000; h = 480; break;   // snooker-ish
+        default: w = 900; h = 530; break;   // 8 Ball Pool
+    }
+}
+
 // ---- tiny ini text (k=v lines, # comments) ----
 struct IniEntry { std::string key, val; };
 
@@ -280,9 +359,128 @@ inline std::vector<IniEntry> iniParse(const std::string& text) {
         e.key = line.substr(0, eq);
         e.val = line.substr(eq + 1);
         while (!e.key.empty() && e.key.back() == ' ') e.key.pop_back();
+        while (!e.val.empty() && (e.val.back() == ' ' || e.val.back() == '\t'))
+            e.val.pop_back();
         es.push_back(e);
     }
     return es;
+}
+
+// Exact-key lookup: the LAST occurrence wins, so a hand-edited file that
+// repeats a key behaves the way ini files usually do.
+inline bool iniGet(const std::vector<IniEntry>& es, const char* key,
+                   std::string& out) {
+    bool found = false;
+    for (const auto& e : es)
+        if (e.key == key) { out = e.val; found = true; }
+    return found;
+}
+
+// ---- the overlay's persistent settings (pool-overlay.ini) ---------------
+// Kept here, platform free, because both of the overlay's ini bugs lived in
+// untestable Win32 code:
+//   * reading scanned the raw file buffer with strstr and then converted from
+//     the match to the next NUL — for `window`, the first key in the file,
+//     that swallowed EVERY REMAINING LINE into the window title, so a saved
+//     title never matched a window again;
+//   * writing formatted into a fixed 1024-byte buffer and passed snprintf's
+//     WOULD-BE length to WriteFile, so a long window title wrote past the end
+//     of the buffer.
+struct Settings {
+    std::string window = "8 Ball Pool";  // "auto" or "" = any pool game
+    double tableW = 900, tableH = 530;
+    int rails = 2, shots = 1, fps = 12;
+    bool guides = true, aimPreview = true, trainer = true, stripLines = true;
+    double ballR = 0, feltTolS = 0.20, feltTolV = 0.30;
+    bool manualRect = false;
+    double rectX0 = 0, rectY0 = 0, rectX1 = 1, rectY1 = 1;
+};
+
+inline bool iniWindowIsAuto(const std::string& w) {
+    return w.empty() || w == "auto";
+}
+
+inline std::string iniD(const char* fmt, double v) {
+    char b[64];
+    std::snprintf(b, sizeof(b), fmt, v);
+    return b;
+}
+inline std::string iniI(long long v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%lld", v);
+    return b;
+}
+
+// File text -> settings. Keys that are absent keep whatever `s` already held,
+// so a partial ini only overrides what it lists (this is what lets the command
+// line win: the caller fills `s` from the parsed arguments first).
+inline void iniApply(Settings& s, const std::string& text) {
+    const std::vector<IniEntry> es = iniParse(text);
+    std::string v;
+    if (iniGet(es, "window", v)) s.window = v;
+    if (iniGet(es, "tableW", v)) s.tableW = std::atof(v.c_str());
+    if (iniGet(es, "tableH", v)) s.tableH = std::atof(v.c_str());
+    if (iniGet(es, "rails", v)) s.rails = std::atoi(v.c_str());
+    if (iniGet(es, "shots", v)) s.shots = std::atoi(v.c_str());
+    if (iniGet(es, "fps", v)) s.fps = std::atoi(v.c_str());
+    if (iniGet(es, "guides", v)) s.guides = std::atoi(v.c_str()) != 0;
+    if (iniGet(es, "aimPreview", v)) s.aimPreview = std::atoi(v.c_str()) != 0;
+    if (iniGet(es, "trainer", v)) s.trainer = std::atoi(v.c_str()) != 0;
+    if (iniGet(es, "stripLines", v)) s.stripLines = std::atoi(v.c_str()) != 0;
+    if (iniGet(es, "ballR", v)) s.ballR = std::atof(v.c_str());
+    if (iniGet(es, "feltTolS", v)) s.feltTolS = std::atof(v.c_str());
+    if (iniGet(es, "feltTolV", v)) s.feltTolV = std::atof(v.c_str());
+    if (iniGet(es, "rectX0", v)) s.rectX0 = std::atof(v.c_str());
+    if (iniGet(es, "rectY0", v)) s.rectY0 = std::atof(v.c_str());
+    if (iniGet(es, "rectX1", v)) s.rectX1 = std::atof(v.c_str());
+    if (iniGet(es, "rectY1", v)) s.rectY1 = std::atof(v.c_str());
+    // `manualRect` is written but deliberately NOT restored: a rect marked on
+    // a previous screen would force itself onto the new one and misalign every
+    // guide. Reading it would resurrect exactly that.
+}
+
+// Settings -> file text. Never truncates and never needs a size cap.
+inline std::string iniWrite(const Settings& s) {
+    std::vector<IniEntry> es;
+    auto add = [&](const char* k, const std::string& v) {
+        IniEntry e; e.key = k; e.val = v; es.push_back(e);
+    };
+    add("window", s.window.empty() ? std::string("auto") : s.window);
+    add("tableW", iniD("%.0f", s.tableW));
+    add("tableH", iniD("%.0f", s.tableH));
+    add("rails", iniI(s.rails));
+    add("shots", iniI(s.shots));
+    add("fps", iniI(s.fps));
+    add("guides", iniI(s.guides ? 1 : 0));
+    add("aimPreview", iniI(s.aimPreview ? 1 : 0));
+    add("trainer", iniI(s.trainer ? 1 : 0));
+    add("ballR", iniD("%.1f", s.ballR));
+    add("feltTolS", iniD("%.2f", s.feltTolS));
+    add("feltTolV", iniD("%.2f", s.feltTolV));
+    add("stripLines", iniI(s.stripLines ? 1 : 0));
+    add("manualRect", iniI(s.manualRect ? 1 : 0));
+    add("rectX0", iniD("%.4f", s.rectX0));
+    add("rectY0", iniD("%.4f", s.rectY0));
+    add("rectX1", iniD("%.4f", s.rectX1));
+    add("rectY1", iniD("%.4f", s.rectY1));
+    return iniSerialize(es);
+}
+
+// Clamp the loaded settings into the ranges the overlay accepts. Kept next to
+// the parser so the CLI clamps and the ini clamps cannot drift apart.
+inline void iniClamp(Settings& s) {
+    if (s.rails < 0) s.rails = 0;
+    if (s.rails > 3) s.rails = 3;
+    if (s.shots < 1) s.shots = 1;
+    if (s.shots > 5) s.shots = 5;
+    if (s.fps < 2) s.fps = 2;
+    if (s.fps > 30) s.fps = 30;
+    if (!(s.tableW >= 200)) s.tableW = 900;
+    if (!(s.tableH >= 100)) s.tableH = 530;
+    if (!(s.ballR >= 0)) s.ballR = 0;
+    if (s.ballR > 200) s.ballR = 200;
+    if (!(s.feltTolS > 0)) s.feltTolS = 0.20;
+    if (!(s.feltTolV > 0)) s.feltTolV = 0.30;
 }
 
 }  // namespace mui

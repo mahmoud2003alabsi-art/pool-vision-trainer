@@ -5,6 +5,17 @@
 #include <numeric>
 
 namespace pool {
+namespace {
+
+bool idxOk(int i, size_t n) { return i >= 0 && i < static_cast<int>(n); }
+
+bool railsOk(const std::vector<int>& rails) {
+    for (int r : rails)
+        if (r < 0 || r > 3) return false;
+    return true;
+}
+
+}  // namespace
 
 Solver::Solver(const TableSpec& table, const std::vector<Ball>& balls, int cueIdx,
                const SolverOptions& opt)
@@ -94,6 +105,13 @@ Shot Solver::solveDirect(int objIdx, int pocketIdx) const {
     s.objectIdx = objIdx;
     s.pocketIdx = pocketIdx;
     if (cueIdx_ < 0) { s.feasible = false; s.note = "no cue ball"; return s; }
+    // Public entry points: indices come from detectors and callers, so they
+    // are validated before anything is subscripted (an out-of-range objIdx
+    // used to read off the end of the ball list).
+    if (!idxOk(cueIdx_, balls_.size())) { s.feasible = false; s.note = "bad cue index"; return s; }
+    if (!idxOk(objIdx, balls_.size())) { s.feasible = false; s.note = "bad object index"; return s; }
+    if (objIdx == cueIdx_) { s.feasible = false; s.note = "object is the cue ball"; return s; }
+    if (!idxOk(pocketIdx, t_.pockets.size())) { s.feasible = false; s.note = "bad pocket index"; return s; }
 
     const Vec2 C = balls_[cueIdx_].pos;
     const Vec2 T = balls_[objIdx].pos;
@@ -135,6 +153,11 @@ Shot Solver::solveBank(int objIdx, int pocketIdx,
     s.objectIdx = objIdx;
     s.pocketIdx = pocketIdx;
     if (cueIdx_ < 0) { s.feasible = false; s.note = "no cue ball"; return s; }
+    if (!idxOk(cueIdx_, balls_.size())) { s.feasible = false; s.note = "bad cue index"; return s; }
+    if (!idxOk(objIdx, balls_.size())) { s.feasible = false; s.note = "bad object index"; return s; }
+    if (objIdx == cueIdx_) { s.feasible = false; s.note = "object is the cue ball"; return s; }
+    if (!idxOk(pocketIdx, t_.pockets.size())) { s.feasible = false; s.note = "bad pocket index"; return s; }
+    if (!railsOk(rails)) { s.feasible = false; s.note = "bad rail index"; return s; }
 
     const Vec2 C = balls_[cueIdx_].pos;
     const Vec2 T = balls_[objIdx].pos;
@@ -193,6 +216,13 @@ Shot Solver::solveKick(int objIdx, const std::vector<int>& rails) const {
     s.objectIdx = objIdx;
     s.pocketIdx = -1;
     if (cueIdx_ < 0) { s.feasible = false; s.note = "no cue ball"; return s; }
+    if (!idxOk(cueIdx_, balls_.size())) { s.feasible = false; s.note = "bad cue index"; return s; }
+    if (!idxOk(objIdx, balls_.size())) { s.feasible = false; s.note = "bad object index"; return s; }
+    if (objIdx == cueIdx_) { s.feasible = false; s.note = "object is the cue ball"; return s; }
+    if (!railsOk(rails)) { s.feasible = false; s.note = "bad rail index"; return s; }
+    // A kick with no rail is not a kick: unfoldPath() would return no bounce
+    // points and hits.back() below dereferenced an empty vector (SEGV).
+    if (rails.empty()) { s.feasible = false; s.note = "kick needs a rail"; return s; }
 
     const Vec2 C = balls_[cueIdx_].pos;
     const Vec2 T = balls_[objIdx].pos;
@@ -202,6 +232,7 @@ Shot Solver::solveKick(int objIdx, const std::vector<int>& rails) const {
     std::vector<Vec2> hits;
     std::string err;
     if (!unfoldPath(C, imgs, rails, hits, err)) { s.feasible = false; s.note = err; return s; }
+    if (hits.empty()) { s.feasible = false; s.note = "no bounce point"; return s; }
 
     // The cue center stops at the contact point (ghost ball), 2R short of
     // the object center along the final approach direction — same convention

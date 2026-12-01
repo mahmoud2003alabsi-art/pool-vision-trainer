@@ -19,6 +19,7 @@
 #include "pool/physics.hpp"
 #include "pool/solver.hpp"
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pool {
@@ -49,16 +50,33 @@ struct ShotAdvice {
 // "stun" | "draw" | "follow" (+ " + left/right english")
 std::string spinLabel(double spinF, double spinS);
 
-// Build the best recipe for one solved shot.
+// The (spinF, spinS) cue-contact presets the advisor searches, in preference
+// order: the first three are the core presets (stun, left english, right
+// english); the rest are draw/follow escapes that are only tried while no
+// scratch-free pot has been found. Exposed so the search space is inspectable
+// and unit-testable. Every entry MUST be distinct: the simulation is
+// deterministic, so a duplicate re-buys an identical answer at full cost.
+std::vector<std::pair<double, double>> spinPresets();
+
+// Build the best recipe for one solved shot. Returns power == 0 when no
+// preset can pot the target (the Monte-Carlo is then skipped: it is the most
+// expensive part of this call and the result would be discarded). `phys`
+// feeds both the recipe search and the success probability, so advice follows
+// a tuned physics model instead of the defaults.
 ShotAdvice adviseShot(const TableSpec& table, const std::vector<Ball>& balls,
-                      const Shot& shot, int cueIdx, int shotIdx = -1);
+                      const Shot& shot, int cueIdx, int shotIdx = -1,
+                      const PhysicsParams& phys = PhysicsParams());
 
 // Advise the first `maxShots` feasible shots and return them sorted best
-// first (success tier, then Monte-Carlo probability, then solver
-// confidence). Infeasible shots are skipped.
+// first: success tier (scratch-free pot, pot, miss), then Monte-Carlo
+// probability in 2% buckets, then more balls potted, then solver confidence
+// (shots arrive best-confidence first, so their index is the tie-break).
+// Infeasible shots and shots with no executable recipe (power == 0) are
+// skipped.
 std::vector<ShotAdvice> adviseShots(const TableSpec& table,
                                     const std::vector<Ball>& balls,
                                     const std::vector<Shot>& shots, int cueIdx,
-                                    int maxShots = 3);
+                                    int maxShots = 3,
+                                    const PhysicsParams& phys = PhysicsParams());
 
 }  // namespace pool

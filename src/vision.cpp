@@ -513,6 +513,14 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
     if (img.empty()) throw std::runtime_error("empty image");
     const int w = img.w, h = img.h;
     const size_t n = static_cast<size_t>(w) * h;
+    // Callers build Image by hand (the overlay copies a screen capture into
+    // one), so w/h and the buffer can disagree. Every loop below indexes px
+    // from w*h, so a short buffer is an out-of-bounds read.
+    if (img.px.size() < n * 3)
+        throw std::runtime_error("image buffer holds " +
+                                 std::to_string(img.px.size()) + " bytes, need " +
+                                 std::to_string(n * 3) + " for " +
+                                 std::to_string(w) + "x" + std::to_string(h));
 
     // 1. Green felt mask (classic tables + the synthetic demo).
     std::vector<uint8_t> surface(n, 0);
@@ -531,14 +539,41 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
     Rect best;
     bool usedFallback = false;
     Hsv feltHue{200.0, 0.7, 0.7};  // dominant felt color (fallback path)
-    bool manual = opt.forceRect.w() > 10 && opt.forceRect.h() > 10;
+    // Felt colour measured at the CENTER of the fitted/forced rect (step 2b).
+    // Hoisted out of that block because two later gates need it in BOTH paths:
+    // feltMedV (adaptive white gates) and, for a forced rect, feltHue itself.
+    Hsv feltMed{200.0, 0.6, 0.6};
+    bool feltMedOk = false;
+
+    // A forced rect arrives from the CLI (--rect / --felt), from
+    // pool-overlay.ini or from live overlay hotkeys, so it can be partly or
+    // wholly outside the image. Every pixel loop below indexes img.px with
+    // it, so it is clamped to the image FIRST and a rect with no meaningful
+    // overlap is reported as an error instead of walking off the end of the
+    // buffer (that used to be a SEGV inside this function).
+    Rect forced = opt.forceRect;
+    bool manual = forced.w() > 10 && forced.h() > 10;
+    if (manual) {
+        forced.x0 = clampd(forced.x0, 0.0, w - 1.0);
+        forced.y0 = clampd(forced.y0, 0.0, h - 1.0);
+        forced.x1 = clampd(forced.x1, 0.0, static_cast<double>(w));
+        forced.y1 = clampd(forced.y1, 0.0, static_cast<double>(h));
+        if (forced.w() <= 10 || forced.h() <= 10)
+            throw std::runtime_error(
+                "forced table rect (" + std::to_string(opt.forceRect.x0) + "," +
+                std::to_string(opt.forceRect.y0) + ")-(" +
+                std::to_string(opt.forceRect.x1) + "," +
+                std::to_string(opt.forceRect.y1) + ") lies outside the " +
+                std::to_string(w) + "x" + std::to_string(h) + " image");
+    }
+
     if (manual) {
         // Manual region ("edit anything" workflow): still build a surface
         // mask for the ballish pass via the dominant-color matcher, which
         // works on any felt color; the auto rect is ignored.
         std::fill(surface.begin(), surface.end(), 0);
         dominantSurfaceRect(img, surface, opt, &feltHue);
-        best = opt.forceRect;
+        best = forced;
         usedFallback = true;
     } else {
         // In-game white aim lines and rail trays can cut the felt into
@@ -633,6 +668,18 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                 medOk = true;
             }
         }
+        feltMed = med;
+        feltMedOk = medOk;
+
+        // Forced rect: the caller fixed the boundary, so the felt colour has to
+        // come from the middle of THAT rect. feltHue was still whatever
+        // dominantSurfaceRect() found over the whole image - which the comment
+        // above already warns can be the navy page background - and feltHue
+        // drives two rejection gates below (the felt-fragment disc test and the
+        // felt-coloured detection drop, which is always armed in this path
+        // because usedFallback is true here). A blue ball 25deg from a navy
+        // background survived; a ball of any colour near it did not.
+        if (manual && medOk) feltHue = med;
 
         if (medOk) {
             // Windows: wide enough to hold a real gradient felt (8BP spans
@@ -654,6 +701,13 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                     c.v <= std::min(0.95, med.v + 0.45))
                     surf2[i] = 1;
             }
+            // The dilation below bridges thin gaps so largestComponent() sees
+            // one felt instead of strips, but it also grows the mask 2px into
+            // every ball, and `ballish = !surface` then erodes each blob by that
+            // ring. Keep the undilated window mask for the forced-rect path,
+            // where the rect is fixed anyway and the mask only decides which
+            // pixels inside it count as felt.
+            std::vector<uint8_t> surfWin = surf2;
             for (int it = 0; it < 2; ++it) {
                 std::vector<uint8_t> nxt = surf2;
                 for (int y = 0; y < h; ++y)
@@ -680,12 +734,25 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             bool overlaps = best2.x0 < oldBest.x1 && oldBest.x0 < best2.x1 &&
                             best2.y0 < oldBest.y1 && oldBest.y0 < best2.y1;
             if (manual) {
-                // Forced boundary: the rect cannot leak — it is fixed by
-                // the caller — so adopt any meaningful mask improvement to
-                // keep ballish correct on gradient felts.
-                if (area2 > bestArea * 1.10 && overlaps) {
-                    surface.swap(surf2);
-                    best = opt.forceRect;
+                // Forced boundary: the rect is the caller's, so the mask cannot
+                // leak it; all the mask still decides is WHICH PIXELS INSIDE THE
+                // RECT count as felt (`ballish = !surface`). The auto path
+                // measures that with this rebuilt window, while the manual path
+                // kept the whole-image dominant-colour mask unless the rebuild
+                // came out 10% larger - and the two disagree at ball edges. On
+                // the fixtures the locked path eroded every ball from R=11.85 to
+                // R=9.25, which ate the white cap off the stripes (whiteRatio
+                // 0.477 -> 0.285, under the 0.42 stripe gate) and re-classified
+                // them as solids: 9 became 1 and 12 became 4. Locking the felt
+                // boundary (tune --rect, analyze --felt, the overlay's F10) must
+                // change the geometry only, never which balls are on the table,
+                // so both paths now segment the felt the same way: with the
+                // dilated mask the locked path shrank every blob by the 2px
+                // dilation ring (area 441 -> 269, rPx 11.85 -> 9.25), which is
+                // what pushed whiteRatio under the stripe gate.
+                if (area2 > 0 && overlaps) {
+                    surface.swap(surfWin);
+                    best = forced;
                     bestArea = area2;
                     feltHue = med;
                 }
@@ -733,11 +800,31 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
              y += 3)
             for (int x = static_cast<int>(field.x0);
                  x < static_cast<int>(field.x1); x += 3) {
-                if (!surface[static_cast<size_t>(y) * w + x]) continue;
-                vv.push_back(rgbToHsv(
-                    img.px[(static_cast<size_t>(y) * w + x) * 3],
-                    img.px[(static_cast<size_t>(y) * w + x) * 3 + 1],
-                    img.px[(static_cast<size_t>(y) * w + x) * 3 + 2]).v);
+                size_t i = static_cast<size_t>(y) * w + x;
+                Hsv c = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1],
+                                 img.px[i * 3 + 2]);
+                // Sample the felt WINDOW, not the `surface` mask, whenever the
+                // median is known: the two paths can end up with different
+                // masks for the very same rect (a forced rect only adopts the
+                // rebuilt mask when it is 10% larger), and feltMedV feeds
+                // `max(0.55, feltMedV)` as the white-ball gate. On the fixtures
+                // that difference alone re-classified stripe balls as solids
+                // under a locked boundary - 9 became 1 and 12 became 4 - so
+                // `tune --rect`, `analyze --felt` and the overlay's F10 lock
+                // silently changed WHICH balls were on the table. Locking the
+                // boundary must change the geometry only.
+                bool feltPx = surface[i];
+                if (feltMedOk) {
+                    double hd = std::fabs(c.h - feltMed.h);
+                    hd = std::min(hd, 360.0 - hd);
+                    feltPx = hd <= 25.0 &&
+                             c.s >= std::max(0.10, feltMed.s - 0.45) &&
+                             c.s <= std::min(0.95, feltMed.s + 0.45) &&
+                             c.v >= 0.30 &&
+                             c.v <= std::min(0.95, feltMed.v + 0.45);
+                }
+                if (!feltPx) continue;
+                vv.push_back(c.v);
             }
         if (!vv.empty()) {
             std::sort(vv.begin(), vv.end());
@@ -876,7 +963,12 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
     };
     double ballR;
     if (opt.forceBallR > 1.0) {
-        ballR = opt.forceBallR;  // manual calibration wins over both paths
+        // Manual calibration wins over both paths — but it comes from a
+        // config file, a CLI flag or a hotkey, so keep it inside a sane band.
+        // An unchecked value (a typo, or garbage from a malformed --rect)
+        // used to make refArea / pocketExcl / every probe disc astronomical
+        // and silently emptied the detection.
+        ballR = clampd(opt.forceBallR, 1.5, std::max(2.0, 0.45 * minDim));
     } else if (usedFallback) {
         ballR = field.w() / logical.w * logical.ballR;
         if (ballR < 2.0) ballR = 2.0;
@@ -1766,7 +1858,6 @@ CueStick findCueStick(const Image& img, Vec2 cuePx, double ballRPx,
     // the IMAGE, not the felt. Measured on real captures: the felt edge
     // cut the visible stick to ~3R and the detector missed it.
     const double m = 4.0;
-    (void)field;
     // Thick rays: the shaft is only 3-4 px wide, so a single-pixel ray
     // samples it intermittently and the run collapses. Each step probes
     // the center plus two perpendicular offsets (+/-2 px) — a hit on any
@@ -1813,46 +1904,166 @@ CueStick findCueStick(const Image& img, Vec2 cuePx, double ballRPx,
         }
         return len;
     };
+    // How wide is the stick-coloured region ACROSS the ray at (x,y)? Used to
+    // tell a cue shaft (~0.4R wide at the tip) from the wood rail that frames
+    // the felt, from brown UI chrome, and from a ray that merely skims either.
+    auto crossExtent = [&](double x, double y, double dx, double dy) {
+        const double nx = -dy, ny = dx;
+        const double budget = ballRPx * 3.0;
+        double total = 0;
+        for (double sgn : {1.0, -1.0}) {
+            bool started = false;
+            double run = 0, gap = 0;
+            for (double t = 1.0; t <= budget; t += 1.0) {
+                double sx = x + nx * sgn * t, sy = y + ny * sgn * t;
+                if (sx < 0 || sy < 0 || sx >= w || sy >= h) {
+                    // Still stick-coloured at the edge of the capture: a shaft
+                    // on the cloth does not run off the image, so charge the
+                    // rest of the budget to this side.
+                    run += budget - t;
+                    break;
+                }
+                if (stickPx(static_cast<int>(sx), static_cast<int>(sy))) {
+                    started = true;
+                    run += 1.0;
+                    gap = 0;
+                } else if (!started) {
+                    // The ray's own samples reach 2px either side of its
+                    // center, so a band it skims starts a little way out; give
+                    // up if nothing shows up within 3px.
+                    if (t > 3.0) break;
+                } else if (++gap > 2.0) {
+                    break;
+                }
+            }
+            total += run;
+        }
+        return total;
+    };
+
+    // How long is the stick-coloured run from `fromR` outward? An object ball
+    // whose colour reads as wood (the yellow/orange solids and stripes) gives a
+    // run of exactly its own diameter, 2R, while `rayLen` measures out to its
+    // FAR side - so the 5R minimum on `len` never excluded it and the demo
+    // fixture reported a phantom cue pointing at the 9-ball with power 0.63. A
+    // real shaft is a long run; require 3R of unbroken stick-coloured pixels.
+    auto runLength = [&](double aDeg, double fromR) {
+        const double a = aDeg * kPi / 180.0;
+        const double dx = std::cos(a), dy = std::sin(a);
+        double run = 0, gap = 0;
+        for (double r = fromR; r <= rMax; r += 1.0) {
+            double x = cuePx.x + dx * r, y = cuePx.y + dy * r;
+            if (x < -m || y < -m || x > w + m || y > h + m) break;
+            if (rayHit(x, y, dx, dy)) {
+                run += 1.0;
+                gap = 0;
+            } else if (++gap > 2.0) {
+                break;
+            }
+        }
+        return run;
+    };
+
     // Coarse sweep, 2 deg steps.
-    int bestA = -1;
-    double bestLen = 0;
     std::vector<double> lens(180, 0.0);
-    for (int ai = 0; ai < 180; ++ai) {
-        double len = rayLen(ai * 2.0, nullptr);
-        lens[ai] = len;
-        if (len > bestLen) {
-            bestLen = len;
-            bestA = ai;
+    for (int ai = 0; ai < 180; ++ai) lens[ai] = rayLen(ai * 2.0, nullptr);
+
+    // Candidates, longest run first. The wood rail that frames the felt yields a
+    // LONGER run than a real shaft (a ray skimming the rail stays stick-coloured
+    // for its whole length), so testing only the single longest candidate meant
+    // the gates below rejected the phantom and threw the real stick away with
+    // it: a cue ball frozen to a cushion hid the player's actual aim.
+    std::vector<int> order(lens.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int x, int y) { return lens[x] > lens[y]; });
+
+    for (size_t ci = 0; ci < order.size(); ++ci) {
+        const int bestA = order[ci];
+        const double bestLen = lens[bestA];
+        if (bestLen < ballRPx * 5.0) break;  // the rest are too short to be a cue
+
+        // The stick is straight: neighbors within +-2 deg must agree, so a lone
+        // rail edge or a wood-colored UI strip cannot win. The peak itself
+        // (d == 0) must be EXCLUDED: including it made `agree >= bestLen` true
+        // by construction and turned this gate into dead code.
+        double agree = 0;
+        for (int d = -2; d <= 2; ++d) {
+            if (d == 0) continue;
+            agree = std::max(agree, lens[(bestA + d + 180) % 180]);
         }
-    }
-    if (bestA < 0 || bestLen < ballRPx * 5.0) return out;
-    // The stick is straight: neighbors within +-2 deg must agree, so a
-    // lone rail edge or a wood-colored UI strip cannot win.
-    double agree = 0;
-    for (int d = -2; d <= 2; ++d)
-        agree = std::max(agree, lens[(bestA + d + 180) % 180]);
-    if (agree < bestLen * 0.55) return out;
-    // Fine sweep, 0.5 deg steps.
-    double bestFine = bestA * 2.0, bestScore = -1;
-    for (double f = bestA * 2.0 - 2.0; f <= bestA * 2.0 + 2.0; f += 0.5) {
-        double len = rayLen(f, nullptr);
-        if (len > bestScore) {
-            bestScore = len;
-            bestFine = f;
+        if (agree < bestLen * 0.55) continue;
+
+        // Gate on the COARSE angle first (one ray walk), and only refine the
+        // candidates that survive: with a cue ball near a cushion dozens of
+        // rail-skimming angles out-rank the real shaft, and spending the fine
+        // sweep on each of them cost more than the whole coarse pass.
+        auto gates = [&](double aDeg, double& tipR, Vec2& tip, double& ca,
+                         double& sa) {
+            const double a = aDeg * kPi / 180.0;
+            ca = std::cos(a);
+            sa = std::sin(a);
+            tipR = 0;
+            rayLen(aDeg, &tipR);
+            if (tipR <= 0) return false;
+            tip = {cuePx.x + ca * tipR, cuePx.y + sa * tipR};
+
+            // Thickness gate: how far stick-coloured pixels extend ACROSS the
+            // ray at the tip. A cue shaft is ~0.4R wide there (a 12-13mm tip
+            // against a 57mm ball); the wood rail framing the felt - and any
+            // other brown band in the window - is far thicker, and a ray that
+            // merely SKIMS such a band (its +-2px probes dipping into it) is
+            // thicker still. Without this a cue ball near a cushion fabricated
+            // a phantom stick: on the synthetic fixtures it reported power 1.0
+            // and an aim pointing into the rail, and both the overlay (live
+            // aim, HUD power) and `simulate` (detected cue pull) trusted it.
+            if (crossExtent(tip.x, tip.y, ca, sa) > ballRPx * 0.9) return false;
+
+            // Length gate: a shaft, not a ball that happens to be wood-coloured.
+            if (runLength(aDeg, tipR) < ballRPx * 3.0) return false;
+
+            // The tip has to sit on the playing surface. A ray that only starts
+            // hitting stick-coloured pixels OUTSIDE the felt is looking at the
+            // frame or at brown UI chrome, not at a cue: the shaft may run far
+            // past the felt - the ray bound stays the image, as measured on real
+            // captures - but the cue always approaches the ball over the cloth.
+            // The 3R margin covers a ball frozen to the cushion with its tip
+            // slightly over the wood.
+            if (field.w() > 0 && field.h() > 0) {
+                const double fm = ballRPx * 3.0;
+                Rect tol{field.x0 - fm, field.y0 - fm, field.x1 + fm,
+                         field.y1 + fm};
+                if (!tol.contains(tip.x, tip.y)) return false;
+            }
+            return true;
+        };
+
+        double tipR = 0, ca = 0, sa = 0;
+        Vec2 tip{};
+        if (!gates(bestA * 2.0, tipR, tip, ca, sa)) continue;
+
+        // Fine sweep, 0.5 deg steps, then the gates once more on the refined
+        // angle (the tip can move by a radius or two).
+        double bestFine = bestA * 2.0, bestScore = -1;
+        for (double f = bestA * 2.0 - 2.0; f <= bestA * 2.0 + 2.0; f += 0.5) {
+            double len = rayLen(f, nullptr);
+            if (len > bestScore) {
+                bestScore = len;
+                bestFine = f;
+            }
         }
+        if (!gates(bestFine, tipR, tip, ca, sa)) continue;
+
+        // The stick extends from the ball at angle a; the aim direction runs
+        // from the stick INTO the ball and beyond.
+        out.dir = {-ca, -sa};
+        out.tip = tip;
+        out.pullPx = std::max(0.0, tipR - ballRPx);
+        out.found = true;
+        // A full draw pulls the tip back by roughly 8 ball radii.
+        out.power = std::min(1.0, out.pullPx / (8.0 * ballRPx));
+        return out;
     }
-    double a = bestFine * kPi / 180.0;
-    // The stick extends from the ball at angle a; the aim direction runs
-    // from the stick INTO the ball and beyond.
-    out.dir = {-std::cos(a), -std::sin(a)};
-    double tipR = 0;
-    rayLen(bestFine, &tipR);
-    if (tipR <= 0) return out;
-    out.tip = {cuePx.x + std::cos(a) * tipR, cuePx.y + std::sin(a) * tipR};
-    out.pullPx = std::max(0.0, tipR - ballRPx);
-    out.found = true;
-    // A full draw pulls the tip back by roughly 8 ball radii.
-    out.power = std::min(1.0, out.pullPx / (8.0 * ballRPx));
     return out;
 }
 

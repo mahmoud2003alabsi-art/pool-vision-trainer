@@ -178,6 +178,225 @@ int main() {
     release(s);
     CHECK(tolS <= 0.6f);
 
+    // 12. The Args <-> mirror glue (syncTuning / applyTuning). This is the
+    //     seam that made every slider in the real overlay inert: the frame
+    //     pulled the mirrors from the arguments AFTER the mouse had written to
+    //     them, then pushed the stale mirrors back. Both orders are exercised
+    //     here so the regression cannot come back silently.
+    {
+        TuningArgs args;
+        args.ballR = 13.5;
+        args.feltTolS = 0.25;
+        args.feltTolV = 0.45;
+        args.rectX0 = 0.1; args.rectY0 = 0.2;
+        args.rectX1 = 0.8; args.rectY1 = 0.9;
+        args.fps = 15; args.rails = 3; args.shots = 4;
+        args.tw = 1000; args.th = 500;
+
+        Tuning mir;
+        syncTuning(mir, args);
+        CHECK_NEAR(mir.ballR, 13.5, 1e-4);
+        CHECK_NEAR(mir.tolS, 0.25, 1e-5);
+        CHECK_NEAR(mir.tolV, 0.45, 1e-5);
+        CHECK_NEAR(mir.rx0, 0.1, 1e-5);
+        CHECK_NEAR(mir.ry0, 0.2, 1e-5);
+        CHECK_NEAR(mir.rx1, 0.8, 1e-5);
+        CHECK_NEAR(mir.ry1, 0.9, 1e-5);
+        CHECK_NEAR(mir.fps, 15, 1e-5);
+        CHECK_NEAR(mir.rails, 3, 1e-5);
+        CHECK_NEAR(mir.shots, 4, 1e-5);
+        CHECK_NEAR(mir.tableW, 1000, 1e-2);
+        CHECK_NEAR(mir.tableH, 500, 1e-2);
+
+        // Round trip with no edit changes nothing and reports no table change.
+        TuningArgs back = args;
+        CHECK(!applyTuning(mir, back));
+        CHECK_NEAR(back.ballR, args.ballR, 1e-4);
+        CHECK_NEAR(back.fps, args.fps, 1e-9);
+        CHECK_NEAR(back.tw, args.tw, 1e-3);
+
+        // applyTuning must copy EVERY field, not just the ones a slider happens
+        // to touch: a field missing here is a setting the panel silently cannot
+        // change.
+        {
+            Tuning full;
+            full.ballR = 7.5f; full.tolS = 0.11f; full.tolV = 0.22f;
+            full.rx0 = 0.125f; full.ry0 = 0.25f;
+            full.rx1 = 0.75f; full.ry1 = 0.875f;
+            full.fps = 24; full.rails = 1; full.shots = 5;
+            full.tableW = 1234; full.tableH = 678;
+            TuningArgs zero;
+            CHECK(applyTuning(full, zero));  // table size differs from defaults
+            CHECK_NEAR(zero.ballR, 7.5, 1e-4);
+            CHECK_NEAR(zero.feltTolS, 0.11, 1e-5);
+            CHECK_NEAR(zero.feltTolV, 0.22, 1e-5);
+            CHECK_NEAR(zero.rectX0, 0.125, 1e-5);
+            CHECK_NEAR(zero.rectY0, 0.25, 1e-5);
+            CHECK_NEAR(zero.rectX1, 0.75, 1e-5);
+            CHECK_NEAR(zero.rectY1, 0.875, 1e-5);
+            CHECK(zero.fps == 24);
+            CHECK(zero.rails == 1);
+            CHECK(zero.shots == 5);
+            CHECK_NEAR(zero.tw, 1234, 1e-2);
+            CHECK_NEAR(zero.th, 678, 1e-2);
+        }
+
+        // A float size the mirrors cannot represent exactly must NOT look like
+        // a table change on every frame.
+        TuningArgs odd;
+        odd.tw = 900.5; odd.th = 530.25;
+        Tuning mirOdd;
+        syncTuning(mirOdd, odd);
+        TuningArgs oddBack = odd;
+        CHECK(!applyTuning(mirOdd, oddBack));
+
+        // A real slider drag: a frame is sync -> input -> apply.
+        std::vector<Tab> gtabs;
+        gtabs.push_back({"DETECT",
+                         {{CT_Slider, "Ball radius", nullptr, &mir.ballR,
+                           nullptr, 0.f, 30.f}}});
+        Metrics gm;
+        State gs;
+        syncTuning(mir, args);                 // pull
+        Rect tr = trackRect(gm, gs, 0);
+        press(gm, gs, gtabs, tr.x + tr.w * 0.5f, tr.y + 5);  // drag to 50%
+        release(gs);
+        CHECK_NEAR(mir.ballR, 15.0, 0.01);     // the model moved the mirror
+        TuningArgs edited = args;
+        applyTuning(mir, edited);              // push
+        CHECK_NEAR(edited.ballR, 15.0, 0.01);  // ...and it reached the args
+
+        // The OLD order (input -> sync -> apply) loses the edit. Asserting the
+        // failure mode keeps the fix honest.
+        Tuning mir2;
+        syncTuning(mir2, args);
+        std::vector<Tab> gtabs2 = gtabs;
+        gtabs2[0].ctrls[0].fval = &mir2.ballR;
+        State gs2;
+        press(gm, gs2, gtabs2, tr.x + tr.w * 0.5f, tr.y + 5);
+        release(gs2);
+        syncTuning(mir2, args);   // <-- the bug: pull AFTER the input
+        TuningArgs lost = args;
+        applyTuning(mir2, lost);
+        CHECK_NEAR(lost.ballR, args.ballR, 1e-4);  // the drag vanished
+    }
+
+    // 13. The table preset combo values.
+    {
+        float w = 0, h = 0;
+        presetSize(0, w, h);
+        CHECK_NEAR(w, 900, 1e-3);
+        CHECK_NEAR(h, 530, 1e-3);
+        presetSize(1, w, h);
+        CHECK_NEAR(w, 1000, 1e-3);
+        CHECK_NEAR(h, 500, 1e-3);
+        presetSize(2, w, h);
+        CHECK_NEAR(w, 800, 1e-3);
+        CHECK_NEAR(h, 400, 1e-3);
+        presetSize(3, w, h);
+        CHECK_NEAR(w, 1000, 1e-3);
+        CHECK_NEAR(h, 480, 1e-3);
+        presetSize(99, w, h);   // out of range falls back to the default
+        CHECK_NEAR(w, 900, 1e-3);
+        CHECK_NEAR(h, 530, 1e-3);
+        presetSize(-1, w, h);
+        CHECK_NEAR(w, 900, 1e-3);
+    }
+
+    // 14. pool-overlay.ini: exact-key parsing, the window-title bug, the
+    //     no-truncation writer and the range clamps. The overlay used to scan
+    //     the raw file with strstr and convert from the match to the next NUL,
+    //     so `window` (the first key) swallowed every remaining line.
+    {
+        Settings s;
+        s.window = "8 Ball Pool";
+        const std::string text = iniWrite(s);
+        CHECK(text.find("window=8 Ball Pool\n") == 0);
+        CHECK(text.find("tableW=900\n") != std::string::npos);
+        CHECK(text.find("manualRect=0\n") != std::string::npos);
+
+        Settings back;
+        iniApply(back, text);
+        CHECK(back.window == "8 Ball Pool");
+        CHECK_NEAR(back.tableW, 900, 1e-9);
+        CHECK_NEAR(back.tableH, 530, 1e-9);
+        CHECK(back.rails == 2 && back.shots == 1 && back.fps == 12);
+        CHECK(back.guides && back.aimPreview && back.trainer && back.stripLines);
+        CHECK_NEAR(back.feltTolS, 0.20, 1e-9);
+        CHECK_NEAR(back.feltTolV, 0.30, 1e-9);
+
+        // A partial file only overrides the keys it lists.
+        Settings partial;
+        partial.fps = 20;
+        partial.window = "Pool Live Tour";
+        iniApply(partial, "# a comment\r\nrails=3\r\nshots=5\r\n");
+        CHECK(partial.rails == 3);
+        CHECK(partial.shots == 5);
+        CHECK(partial.fps == 20);                 // untouched
+        CHECK(partial.window == "Pool Live Tour");  // untouched
+
+        // Exact keys only: substrings must not match.
+        Settings exact;
+        iniApply(exact, "maxrails=9\ntableWidth=1\nshotsx=7\nmywindow=nope\n");
+        CHECK(exact.rails == 2);
+        CHECK_NEAR(exact.tableW, 900, 1e-9);
+        CHECK(exact.shots == 1);
+        CHECK(exact.window == "8 Ball Pool");
+
+        // The window value stops at the end of its line.
+        Settings win;
+        iniApply(win, "window=Some Game\ntableW=1234\nfps=9\n");
+        CHECK(win.window == "Some Game");
+        CHECK_NEAR(win.tableW, 1234, 1e-9);
+
+        // "auto" and an empty value both mean "any pool game".
+        CHECK(iniWindowIsAuto("auto"));
+        CHECK(iniWindowIsAuto(""));
+        CHECK(!iniWindowIsAuto("8 Ball Pool"));
+
+        // manualRect is written but never restored.
+        Settings mr;
+        mr.manualRect = true;
+        const std::string mrText = iniWrite(mr);
+        CHECK(mrText.find("manualRect=1\n") != std::string::npos);
+        Settings mrBack;
+        iniApply(mrBack, mrText);
+        CHECK(!mrBack.manualRect);
+
+        // A long window title round-trips in full: the old char buf[1024] plus
+        // a would-be length passed to WriteFile truncated and over-read here.
+        Settings big;
+        big.window = std::string(1200, 'W');
+        Settings bigBack;
+        iniApply(bigBack, iniWrite(big));
+        CHECK(bigBack.window.size() == 1200);
+        CHECK(bigBack.window == big.window);
+
+        // The last occurrence of a repeated key wins.
+        Settings dup;
+        iniApply(dup, "fps=5\nfps=25\n");
+        CHECK(dup.fps == 25);
+
+        // iniClamp brings hostile values back into the accepted ranges.
+        Settings wild;
+        iniApply(wild, "rails=99\nshots=-3\nfps=1000\ntableW=1\ntableH=-5\n"
+                       "ballR=-2\nfeltTolS=0\nfeltTolV=abc\n");
+        iniClamp(wild);
+        CHECK(wild.rails == 3);
+        CHECK(wild.shots == 1);
+        CHECK(wild.fps == 30);
+        CHECK_NEAR(wild.tableW, 900, 1e-9);
+        CHECK_NEAR(wild.tableH, 530, 1e-9);
+        CHECK_NEAR(wild.ballR, 0, 1e-9);
+        CHECK_NEAR(wild.feltTolS, 0.20, 1e-9);
+        CHECK_NEAR(wild.feltTolV, 0.30, 1e-9);
+        Settings ok;
+        iniApply(ok, "rails=2\nshots=3\nfps=12\ntableW=1000\ntableH=500\n");
+        iniClamp(ok);
+        CHECK(ok.rails == 2 && ok.shots == 3 && ok.fps == 12);
+        CHECK_NEAR(ok.tableW, 1000, 1e-9);
+    }
+
     if (gFail == 0) {
         std::printf("ALL MENU TESTS PASSED\n");
         return 0;

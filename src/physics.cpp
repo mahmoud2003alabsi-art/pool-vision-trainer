@@ -41,6 +41,10 @@ SimResult simulate(const TableSpec& t, const std::vector<Ball>& balls,
         if (cueIdx < 0 && balls[i].kind == "cue") cueIdx = static_cast<int>(i);
     }
     if (cueIdx < 0) return res;
+    // Index comparisons below are size_t vs int; make the cue index unsigned
+    // once (it is provably >= 0 here) so -Wsign-compare stays clean and a
+    // future refactor cannot reintroduce a signed/unsigned mix-up.
+    const size_t cueI = static_cast<size_t>(cueIdx);
 
     std::vector<S> st;
     st.reserve(balls.size());
@@ -145,7 +149,7 @@ SimResult simulate(const TableSpec& t, const std::vector<Ball>& balls,
                 // a non-zero id, and then the follow/draw kick and the
                 // first-contact bookkeeping silently vanished.
                 Vec2 cuePre;
-                bool cueIsI = i == cueIdx, cueIsJ = j == cueIdx;
+                bool cueIsI = i == cueI, cueIsJ = j == cueI;
                 if (cueIsI) cuePre = st[i].v.len() > 1e-9 ? st[i].v.norm() : Vec2{};
                 if (cueIsJ) cuePre = st[j].v.len() > 1e-9 ? st[j].v.norm() : Vec2{};
 
@@ -207,7 +211,7 @@ SimResult simulate(const TableSpec& t, const std::vector<Ball>& balls,
                     st[i].active = false;
                     st[i].v = Vec2{};
                     res.potted.push_back(st[i].id);
-                    if (i == cueIdx) res.cueScratch = true;
+                    if (i == cueI) res.cueScratch = true;
                     res.events.push_back({time, "pot", st[i].id,
                                           static_cast<int>(k), st[i].p});
                     break;

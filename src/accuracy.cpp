@@ -60,17 +60,21 @@ struct Sample {
     double aimDeg, power, spinF, spinS;
 };
 
-// One perturbed execution of the shot under the noise model.
-Sample perturb(const Vec2& aimDir, double power, double spinF, double spinS,
-               const NoiseModel& nm, std::mt19937& rng) {
+// One perturbed execution of the shot under the noise model. `p` supplies the
+// speed scale: the power -> velocity conversion must use the SAME params the
+// simulation runs with, otherwise a tuned maxShotSpeed silently rescales the
+// speed noise against the default.
+Sample perturb(double power, double spinF, double spinS, const NoiseModel& nm,
+               const PhysicsParams& p, std::mt19937& rng) {
     Sample s;
     std::normal_distribution<double> g01(0.0, 1.0);
     double sigmaU = nm.speedSigma / metersPerUnit();  // units/s
     s.aimDeg = g01(rng) * nm.aimSigmaDeg;
-    double speed = PhysicsParams{}.maxShotSpeed *
-                   clampd(power, 0.05, 1.0);
+    double maxSpeed = p.maxShotSpeed > 1e-9 ? p.maxShotSpeed
+                                            : PhysicsParams{}.maxShotSpeed;
+    double speed = maxSpeed * clampd(power, 0.05, 1.0);
     speed += g01(rng) * sigmaU;
-    s.power = clampd(speed / PhysicsParams{}.maxShotSpeed, 0.05, 1.0);
+    s.power = clampd(speed / maxSpeed, 0.05, 1.0);
     double tipSigma = nm.tipSigmaMm / ballRadiusMm();  // ball-radius units
     s.spinF = clampd(spinF + g01(rng) * tipSigma, -1.0, 1.0);
     s.spinS = clampd(spinS + g01(rng) * tipSigma, -1.0, 1.0);
@@ -90,13 +94,14 @@ double shotSuccessProbability(const TableSpec& t,
 
     std::mt19937 rng(nm.seed);
     int ok = 0, total = std::max(1, nm.samples);
+    double maxSpeed = p.maxShotSpeed > 1e-9 ? p.maxShotSpeed
+                                            : PhysicsParams{}.maxShotSpeed;
     for (int k = 0; k < total; ++k) {
-        Sample s = perturb(dir, power, spinF, spinS, nm, rng);
+        Sample s = perturb(power, spinF, spinS, nm, p, rng);
         double rad = s.aimDeg * 3.14159265358979323846 / 180.0;
         Vec2 d{dir.x * std::cos(rad) - dir.y * std::sin(rad),
                dir.x * std::sin(rad) + dir.y * std::cos(rad)};
-        SimResult r = simulate(t, balls,
-                               d * (PhysicsParams{}.maxShotSpeed * s.power),
+        SimResult r = simulate(t, balls, d * (maxSpeed * s.power),
                                s.spinF, s.spinS, p);
         bool potted = std::find(r.potted.begin(), r.potted.end(), targetId) !=
                       r.potted.end();

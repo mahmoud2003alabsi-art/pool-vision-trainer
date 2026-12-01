@@ -3,5 +3,9 @@ artifacts/
 demo_output/
 *.o
 *.png
+# Regression fixtures ARE tracked: they are the only recorded captures the
+# detector can be re-checked against. Everything else generated (*.png output of
+# demo/analyze/simulate) stays out of git.
 !docs/*.png
+!tests/fixtures/*.png
 core

@@ -178,6 +178,107 @@ int main() {
         CHECK(pNoCue == 0.0);
     }
 
+    // ------------------------------------------------------------------
+    // 6. PhysicsParams must actually reach the Monte-Carlo. The signature
+    //    took `p` but never used it: the power -> velocity conversion and the
+    //    simulation both ran on the DEFAULTS, so a tuned physics model (a
+    //    different cloth, a different table speed, different pocket jaws)
+    //    silently produced probabilities for a table nobody was playing on.
+    // ------------------------------------------------------------------
+    {
+        TableSpec t = tbl();
+        std::vector<Ball> balls = {makeBall(0, "cue", "white", 450, 100),
+                                   makeBall(3, "solid", "red", 450, 300)};
+        Vec2 aim = (t.pockets[4].pos - balls[0].pos).norm();
+        const double power = 0.35;
+        const accuracy::NoiseModel nm;  // defaults: 200 samples
+
+        double base = shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3);
+        CHECK(base > 0.9);
+        // The same call with the defaults passed EXPLICITLY must agree.
+        CHECK(shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3, nm,
+                                     PhysicsParams()) == base);
+
+        // A cloth that stops every ball dead: nothing can pot.
+        PhysicsParams sticky;
+        sticky.frictionDecel = 1e6;
+        CHECK(shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3, nm,
+                                     sticky) == 0.0);
+
+        // maxShotSpeed scales the delivered velocity: at 10 units/s the cue
+        // never reaches the object ball, so the probability must be 0 while
+        // the default model pots it. This is the assertion that fails when
+        // the speed scale comes from a hardcoded default.
+        PhysicsParams slow;
+        slow.maxShotSpeed = 10.0;
+        CHECK(shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3, nm,
+                                     slow) == 0.0);
+
+        // A degenerate maxShotSpeed must not divide by zero or produce NaN:
+        // perturb() falls back to the default scale.
+        PhysicsParams zero;
+        zero.maxShotSpeed = 0.0;
+        double pZero = shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3,
+                                              nm, zero);
+        CHECK(std::isfinite(pZero) && pZero >= 0.0 && pZero <= 1.0);
+        PhysicsParams neg;
+        neg.maxShotSpeed = -1200.0;
+        double pNeg = shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3,
+                                             nm, neg);
+        CHECK(std::isfinite(pNeg) && pNeg >= 0.0 && pNeg <= 1.0);
+
+        // Pocket jaws also come from `p`.
+        PhysicsParams tinyJaws;
+        tinyJaws.pocketCapture = 0.5;  // no pocket accepts a ball
+        CHECK(shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3, nm,
+                                     tinyJaws) == 0.0);
+
+        // Zero noise collapses the model onto the deterministic simulation,
+        // so the answer is exactly 0 or 1 for every sample — this pins that
+        // the perturbation is applied PER SAMPLE, not once.
+        accuracy::NoiseModel quiet;
+        quiet.aimSigmaDeg = 0.0;
+        quiet.speedSigma = 0.0;
+        quiet.tipSigmaMm = 0.0;
+        quiet.samples = 7;
+        double pq = shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3,
+                                           quiet);
+        CHECK(pq == 0.0 || pq == 1.0);
+        CHECK(pq == 1.0);  // and this shot is makeable without noise
+
+        // Extreme noise drives the probability down from the quiet case.
+        accuracy::NoiseModel wild;
+        wild.aimSigmaDeg = 6.0;
+        wild.samples = 200;
+        double pw = shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3,
+                                           wild);
+        CHECK(pw < pq);
+
+        // samples is clamped to at least 1 (a 0-sample model must not divide
+        // by zero) and the result stays a probability.
+        accuracy::NoiseModel none;
+        none.samples = 0;
+        double pn = shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3,
+                                           none);
+        CHECK(pn >= 0.0 && pn <= 1.0);
+        none.samples = -5;
+        CHECK(shotSuccessProbability(t, balls, 0, aim, power, 0, 0, 3, none) >=
+              0.0);
+
+        // Hostile inputs stay defined.
+        CHECK(shotSuccessProbability(t, balls, 99, aim, power, 0, 0, 3) == 0.0);
+        CHECK(shotSuccessProbability(t, balls, 0, aim, power, 0, 0, -1) == 0.0);
+        double pz = shotSuccessProbability(t, balls, 0, Vec2{0, 0}, power, 0, 0,
+                                           3);
+        CHECK(std::isfinite(pz) && pz >= 0.0 && pz <= 1.0);
+        // Out-of-range spin is clamped by the model, never propagated.
+        double pSpin = shotSuccessProbability(t, balls, 0, aim, power, -99.0,
+                                              99.0, 3);
+        CHECK(std::isfinite(pSpin) && pSpin >= 0.0 && pSpin <= 1.0);
+        // Empty ball list.
+        CHECK(shotSuccessProbability(t, {}, 0, aim, power, 0, 0, 3) == 0.0);
+    }
+
     std::printf("accuracy tests: %d checks passed\n", g_checks);
     return 0;
 }

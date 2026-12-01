@@ -16,6 +16,24 @@ TableSpec TableSpec::standard() {
     return t;
 }
 
+TableSpec TableSpec::make(double w, double h) {
+    TableSpec t = standard();
+    // Degenerate sizes fall back to the standard field rather than producing
+    // a table with pockets stacked on one point (callers pass CLI numbers).
+    if (!(w > 1.0) || !(h > 1.0)) return t;
+    t.w = w;
+    t.h = h;
+    t.pockets = {
+        {{0, 0},},        // top-left corner
+        {{w / 2, 0},},    // top side
+        {{w, 0},},        // top-right corner
+        {{0, h},},        // bottom-left corner
+        {{w / 2, h},},    // bottom side
+        {{w, h},},        // bottom-right corner
+    };
+    return t;
+}
+
 double segPointDist(const Vec2& a, const Vec2& b, const Vec2& p) {
     Vec2 ab = b - a;
     double l2 = ab.len2();

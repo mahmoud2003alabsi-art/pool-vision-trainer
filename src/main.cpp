@@ -56,24 +56,197 @@ struct Args {
     std::string in;
     std::string out = "output";
     unsigned seed = 42;
+    bool random = false;      // demo: render a random layout, not the curated one
     double tableW = 900, tableH = 450;
     int maxRails = 2;
     int top = 3;
     double power = -1.0;      // <0 = auto (minimum that pots)
     double contactX = 0, contactY = 0;  // cue contact point, ball-radius units
-    double dirDeg = -999;     // manual aim direction (image axes, y down)
+    double dirDeg = 0;        // manual aim direction (image axes, y down)
+    bool hasDirDeg = false;   // set by --dir; a sentinel value used to hide a
+                              // legitimate --dir -950 behind the "unset" case
     int shotIdx = 1;          // 1-based solver shot index for simulate
-    // tune overrides
-    std::string rectOverride;  // "x0,y0,x1,y1" pixels
+    // detection calibration overrides ("edit anything"), shared by every
+    // command that runs detection
     double ballR = 0;          // px, 0 = auto
     double tolS = -1, tolV = -1;
     bool noStrip = false;
     bool saveIni = false;
 };
 
-// Optional locked-boundary override for analyze (--felt x0,y0,x1,y1):
-// runs detection with the felt FORCED, exactly as the overlay lock does.
+// Forced table rect (--rect / --felt x0,y0,x1,y1, image pixels): runs
+// detection with the felt FORCED, exactly as the overlay lock does.
 static Rect g_feltRectOverride{0, 0, 0, 0};
+static bool g_hasForcedRect = false;
+
+// ---- usage + validated flag parsing -------------------------------------
+// Every numeric flag used to go straight through std::stod/std::stoi, which
+// THROWS on garbage. Nothing caught it, so `pool-trainer analyze x.png --power
+// abc` died with std::terminate (SIGABRT, exit 134) and no message at all.
+static const char* const kUsage =
+    "pool-trainer - offline pool vision + shot solver\n"
+    "\n"
+    "usage:\n"
+    "  pool-trainer demo     [--out DIR] [--seed N] [--random] [--max-rails N]\n"
+    "                        [--top N]\n"
+    "  pool-trainer analyze  <image> [--out DIR] [--table WxH] [--max-rails N]\n"
+    "                        [--top N] [--felt x0,y0,x1,y1] [--ballr N]\n"
+    "                        [--tols S] [--tolv V] [--no-strip]\n"
+    "  pool-trainer simulate <image> [--out DIR] [--table WxH] [--power P]\n"
+    "                        [--contact DX,DY] [--dir DEG] [--shot N]\n"
+    "                        [--max-rails N] [--rect x0,y0,x1,y1] [--ballr N]\n"
+    "                        [--tols S] [--tolv V] [--no-strip]\n"
+    "  pool-trainer tune     <image> [--out DIR] [--table WxH]\n"
+    "                        [--rect x0,y0,x1,y1] [--ballr N] [--tols S]\n"
+    "                        [--tolv V] [--no-strip] [--save]\n"
+    "  pool-trainer version\n"
+    "  pool-trainer --help   this text\n"
+    "\n"
+    "options:\n"
+    "  --out DIR          where the PNG/JSON artifacts go (default: output)\n"
+    "  --seed N           demo seed: felt noise, and the layout when --random\n"
+    "                     (default 42)\n"
+    "  --random           demo: render a random scene instead of the curated\n"
+    "                     one (the detection fixtures are generated this way)\n"
+    "  --table WxH        logical playing field the detections map onto\n"
+    "                     (default 900x450; the six pockets are re-laid out for\n"
+    "                     the new size)\n"
+    "  --max-rails N      max cushion bounces for bank/kick shots (default 2)\n"
+    "  --top N            how many best shots to report and annotate (default 3)\n"
+    "  --power P          cue power 0.05..1 (default: the player's own pull when\n"
+    "                     visible, else the minimum power that pots)\n"
+    "  --contact DX,DY    cue contact point in ball-radius units (+Y follow,\n"
+    "                     -Y draw, X side english; default 0,0 = stun)\n"
+    "  --dir DEG          manual aim direction in degrees (image axes, y down)\n"
+    "  --shot N           1-based solver shot to simulate (default 1)\n"
+    "  --rect X0,Y0,X1,Y1 force the table rect, in image pixels. Accepted by\n"
+    "  --felt X0,Y0,X1,Y1 every command that runs detection (the two are\n"
+    "                     synonyms); --felt reads better when verifying a\n"
+    "                     locked boundary, --rect when calibrating one.\n"
+    "  --ballr N          force the ball radius in px (0 or absent = auto)\n"
+    "  --tols S           felt match tolerance S\n"
+    "  --tolv V           felt match tolerance V\n"
+    "  --no-strip         keep in-game aim lines instead of stripping them\n"
+    "  --save             tune: also write pool-overlay.ini into --out\n"
+    "\n"
+    "Exit codes: 0 ok, 1 pipeline/detection failure, 2 bad command line.\n";
+
+void printUsage(FILE* out) { std::fputs(kUsage, out); }
+
+[[noreturn]] void usageError(const std::string& msg) {
+    std::fprintf(stderr, "error: %s\n", msg.c_str());
+    std::fprintf(stderr, "try: pool-trainer --help\n");
+    std::exit(2);
+}
+
+double flagDouble(const std::string& flag, const std::string& v) {
+    size_t end = 0;
+    double d = 0;
+    try {
+        d = std::stod(v, &end);
+    } catch (const std::exception&) {
+        usageError(flag + " expects a number, got '" + v + "'");
+    }
+    while (end < v.size() &&
+           std::isspace(static_cast<unsigned char>(v[end])))
+        ++end;
+    if (end != v.size())
+        usageError(flag + " expects a number, got '" + v + "'");
+    if (!std::isfinite(d)) usageError(flag + " must be finite, got '" + v + "'");
+    return d;
+}
+
+long long flagInt(const std::string& flag, const std::string& v) {
+    size_t end = 0;
+    long long n = 0;
+    try {
+        n = std::stoll(v, &end);
+    } catch (const std::exception&) {
+        usageError(flag + " expects an integer, got '" + v + "'");
+    }
+    while (end < v.size() &&
+           std::isspace(static_cast<unsigned char>(v[end])))
+        ++end;
+    if (end != v.size())
+        usageError(flag + " expects an integer, got '" + v + "'");
+    return n;
+}
+
+unsigned long long flagUint(const std::string& flag, const std::string& v) {
+    long long n = flagInt(flag, v);
+    if (n < 0) usageError(flag + " must not be negative, got '" + v + "'");
+    return static_cast<unsigned long long>(n);
+}
+
+// "x0,y0,x1,y1" -> Rect, or a clean usage error. The old --rect loop filled a
+// raw `double v[4]` and only assigned what it managed to parse, so
+// `--rect 100,100` handed UNINITIALIZED stack garbage to the detector, which
+// then walked off the end of the image buffer.
+// A numeric flag is only meaningful inside a range, and every one of them used
+// to be accepted blindly: --power 5 was clamped somewhere deep in the
+// simulator, --max-rails 40 made the solver explode, --ballr 0.5 was silently
+// dropped by applyCalibration's `> 1` test so the flag did nothing at all.
+// Validate here, where the flag name and the raw text are still known.
+std::string num(double d) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%g", d);
+    return b;
+}
+
+double flagRange(const std::string& flag, const std::string& v, double lo,
+                 double hi) {
+    double d = flagDouble(flag, v);
+    if (d < lo || d > hi)
+        usageError(flag + " must be in [" + num(lo) + ", " + num(hi) +
+                   "], got '" + v + "'");
+    return d;
+}
+
+int flagRangeInt(const std::string& flag, const std::string& v, long long lo,
+                 long long hi) {
+    long long n = flagInt(flag, v);
+    if (n < lo || n > hi)
+        usageError(flag + " must be in [" + std::to_string(lo) + ", " +
+                   std::to_string(hi) + "], got '" + v + "'");
+    return static_cast<int>(n);
+}
+
+Rect flagRect(const std::string& flag, const std::string& v) {
+    std::vector<double> nums;
+    size_t pos = 0;
+    while (pos <= v.size()) {
+        size_t comma = v.find(',', pos);
+        nums.push_back(flagDouble(
+            flag, v.substr(pos, comma == std::string::npos ? std::string::npos
+                                                           : comma - pos)));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (nums.size() != 4)
+        usageError(flag + " expects exactly 4 numbers (x0,y0,x1,y1), got " +
+                   std::to_string(nums.size()) + " in '" + v + "'");
+    Rect r{nums[0], nums[1], nums[2], nums[3]};
+    // An inverted or empty rect is never what the caller meant; the detector
+    // would only report a confusing "lies outside the image" for it. Rects
+    // inside the image that miss the felt stay the detector's problem (exit 1).
+    if (r.w() <= 0 || r.h() <= 0)
+        usageError(flag + " must have x1 > x0 and y1 > y0, got '" + v + "'");
+    return r;
+}
+
+// The calibration overrides apply to EVERY command that runs detection.
+// simulate used to build a bare DetectOptions, so --ballr / --tols / --tolv /
+// --rect / --no-strip were silently ignored there.
+void applyCalibration(DetectOptions& dopt, const Args& a) {
+    // parseArgs already rejected out-of-range values, so nothing is silently
+    // dropped here any more: the old `a.ballR > 1` test meant --ballr 0.5 was
+    // ignored without a word, and a --rect narrower than 10px was discarded.
+    if (a.tolS > 0) dopt.feltTolS = a.tolS;  // -1 = absent, keep the default
+    if (a.tolV > 0) dopt.feltTolV = a.tolV;
+    dopt.stripLines = !a.noStrip;
+    if (a.ballR > 0) dopt.forceBallR = a.ballR;  // 0 = auto
+    if (g_hasForcedRect) dopt.forceRect = g_feltRectOverride;
+}
 
 Args parseArgs(int argc, char** argv) {
     Args a;
@@ -81,61 +254,64 @@ Args parseArgs(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
         auto need = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "missing value for %s\n", flag);
-                std::exit(2);
-            }
+            if (i + 1 >= argc) usageError(std::string("missing value for ") + flag);
             return argv[++i];
         };
-        if (s == "--out") a.out = need(s.c_str());
-        else if (s == "--seed") a.seed = static_cast<unsigned>(std::stoul(need(s.c_str())));
+        if (s == "--help" || s == "-h") {
+            printUsage(stdout);
+            std::exit(0);
+        } else if (s == "--out") a.out = need(s.c_str());
+        else if (s == "--seed")
+            a.seed = static_cast<unsigned>(flagUint(s, need(s.c_str())));
         else if (s == "--table") {
             std::string v = need(s.c_str());
             size_t x = v.find('x');
-            if (x == std::string::npos) {
-                std::fprintf(stderr, "--table expects WxH (e.g. 900x450)\n");
-                std::exit(2);
-            }
-            a.tableW = std::stod(v.substr(0, x));
-            a.tableH = std::stod(v.substr(x + 1));
-        } else if (s == "--max-rails") a.maxRails = std::stoi(need(s.c_str()));
-        else if (s == "--top") a.top = std::stoi(need(s.c_str()));
-        else if (s == "--power") a.power = std::stod(need(s.c_str()));
+            if (x == std::string::npos)
+                usageError("--table expects WxH (e.g. 900x450), got '" + v + "'");
+            // Same lower bounds the overlay's ini clamps to (menu_ui.hpp
+            // iniClamp): a field smaller than this cannot hold six pockets.
+            a.tableW = flagRange("--table W", v.substr(0, x), 200, 1e6);
+            a.tableH = flagRange("--table H", v.substr(x + 1), 100, 1e6);
+        } else if (s == "--max-rails")
+            a.maxRails = flagRangeInt(s, need(s.c_str()), 0, 3);
+        else if (s == "--top") a.top = flagRangeInt(s, need(s.c_str()), 1, 50);
+        else if (s == "--power") a.power = flagRange(s, need(s.c_str()), 0.05, 1.0);
+        else if (s == "--random") a.random = true;
         else if (s == "--contact") {
             std::string v = need(s.c_str());
             size_t c = v.find(',');
-            if (c == std::string::npos) {
-                std::fprintf(stderr, "--contact expects DX,DY in [-1,1] (e.g. 0,-0.6)\n");
-                std::exit(2);
-            }
-            a.contactX = std::stod(v.substr(0, c));
-            a.contactY = std::stod(v.substr(c + 1));
-        } else if (s == "--dir") a.dirDeg = std::stod(need(s.c_str()));
-        else if (s == "--shot") a.shotIdx = std::stoi(need(s.c_str()));
-        else if (s == "--rect") a.rectOverride = need(s.c_str());
-        else if (s == "--felt") {
-            double v[4];
-            int k = 0;
-            size_t pos = 0;
-            std::string sv = need(s.c_str());
-            while (k < 4) {
-                size_t comma = sv.find(',', pos);
-                v[k++] = std::stod(sv.substr(
-                    pos, comma == std::string::npos ? sv.size() - pos
-                                                    : comma - pos));
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
-            }
-            if (k == 4)
-                g_feltRectOverride = Rect{v[0], v[1], v[2], v[3]};
+            if (c == std::string::npos)
+                usageError("--contact expects DX,DY in [-1,1] (e.g. 0,-0.6), "
+                           "got '" + v + "'");
+            a.contactX = flagRange("--contact DX", v.substr(0, c), -1.0, 1.0);
+            a.contactY = flagRange("--contact DY", v.substr(c + 1), -1.0, 1.0);
+        } else if (s == "--dir") {
+            a.dirDeg = flagDouble(s, need(s.c_str()));
+            a.hasDirDeg = true;
+        } else if (s == "--shot")
+            a.shotIdx = flagRangeInt(s, need(s.c_str()), 1, 1000);
+        else if (s == "--rect" || s == "--felt") {
+            g_feltRectOverride = flagRect(s, need(s.c_str()));
+            g_hasForcedRect = true;
         }
-        else if (s == "--ballr") a.ballR = std::stod(need(s.c_str()));
-        else if (s == "--tols") a.tolS = std::stod(need(s.c_str()));
-        else if (s == "--tolv") a.tolV = std::stod(need(s.c_str()));
+        else if (s == "--ballr") {
+            // 0 keeps the detector's own estimate; anything else is a radius in
+            // pixels (a real table fills 300..1900px, so 1..500 is generous).
+            std::string v = need(s.c_str());
+            double b = flagDouble(s, v);
+            if (b != 0 && (b < 1 || b > 500))
+                usageError("--ballr must be 0 (auto) or 1..500 px, got '" + v +
+                           "'");
+            a.ballR = b;
+        }
+        else if (s == "--tols") a.tolS = flagRange(s, need(s.c_str()), 0.01, 1.0);
+        else if (s == "--tolv") a.tolV = flagRange(s, need(s.c_str()), 0.01, 1.0);
         else if (s == "--no-strip") a.noStrip = true;
         else if (s == "--save") a.saveIni = true;
         else if (s == "demo" || s == "analyze" || s == "version" ||
                  s == "simulate" || s == "tune") a.cmd = s;
+        else if (s.size() > 1 && s[0] == '-' && s[1] == '-')
+            usageError("unknown option '" + s + "'");
         else pos.push_back(s);
     }
     if (!pos.empty()) a.in = pos[0];
@@ -171,12 +347,11 @@ std::string labelFor(const Detection& d) {
 // The full pipeline shared by demo and analyze.
 int runPipeline(const Image& img, const TableSpec& table, const std::string& outDir,
                 const std::string& baseName, int maxRails, int top,
-                const SynthScene* groundTruth = nullptr) {
+                const SynthScene* groundTruth, const Args& a) {
     fs::create_directories(outDir);
 
     DetectOptions dopt;
-    if (g_feltRectOverride.w() > 10 && g_feltRectOverride.h() > 10)
-        dopt.forceRect = g_feltRectOverride;  // locked-boundary verification
+    applyCalibration(dopt, a);
     DetectResult det;
     try {
         det = detectBalls(img, dopt, table);
@@ -244,7 +419,11 @@ int runPipeline(const Image& img, const TableSpec& table, const std::string& out
 
     // Full shot recipes for the best shots: recommended power, cue contact
     // point, predicted destinations and Monte-Carlo success probability.
-    std::vector<ShotAdvice> advices = adviseShots(tbl, balls, shots, cueIdx, 3);
+    // --top drives the recipe count too: it used to be hardcoded to 3 while
+    // the shot list above respected --top, so `--top 1` still paid for (and
+    // printed) three Monte-Carlo recipes.
+    std::vector<ShotAdvice> advices =
+        adviseShots(tbl, balls, shots, cueIdx, std::max(1, top));
 
     std::cout << "\nshots found: " << shots.size() << " (top " << top << ")\n";
     for (int i = 0; i < static_cast<int>(shots.size()) && i < top; ++i) {
@@ -578,6 +757,7 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
                 const Args& a) {
     fs::create_directories(outDir);
     DetectOptions dopt;
+    applyCalibration(dopt, a);  // --ballr/--tols/--tolv/--rect/--no-strip
     DetectResult det;
     try {
         det = detectBalls(img, dopt, tableIn);
@@ -633,7 +813,7 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
     std::string aimSource;
     int targetId = -1;
     bool haveDir = false;
-    if (a.dirDeg > -900) {
+    if (a.hasDirDeg) {  // was `a.dirDeg > -900`: --dir -950 was silently dropped
         double rad = a.dirDeg * 3.14159265358979323846 / 180.0;
         dirL = toLogicalDir(Vec2{std::cos(rad), std::sin(rad)});
         aimSource = "manual";
@@ -825,23 +1005,7 @@ int runTune(const Image& img, const TableSpec& tableIn, const std::string& outDi
             const std::string& baseName, const Args& a) {
     fs::create_directories(outDir);
     DetectOptions dopt;
-    if (a.tolS >= 0) dopt.feltTolS = a.tolS;
-    if (a.tolV >= 0) dopt.feltTolV = a.tolV;
-    dopt.stripLines = !a.noStrip;
-    if (a.ballR > 1) dopt.forceBallR = a.ballR;
-    if (!a.rectOverride.empty()) {
-        double v[4];
-        int k = 0;
-        size_t pos = 0;
-        while (k < 4) {
-            size_t comma = a.rectOverride.find(',', pos);
-            v[k++] = std::stod(a.rectOverride.substr(
-                pos, comma == std::string::npos ? std::string::npos : comma - pos));
-            if (comma == std::string::npos) break;
-            pos = comma + 1;
-        }
-        dopt.forceRect = Rect{v[0], v[1], v[2], v[3]};
-    }
+    applyCalibration(dopt, a);  // rect validated by flagRect() at parse time
     DetectResult det;
     try {
         det = detectBalls(img, dopt, tableIn);
@@ -893,15 +1057,17 @@ int runTune(const Image& img, const TableSpec& tableIn, const std::string& outDi
                      baseName.c_str(), a.tableW, a.tableH, a.maxRails, a.top,
                      a.ballR > 1 ? a.ballR : 0.0, dopt.feltTolS, dopt.feltTolV,
                      dopt.stripLines ? 1 : 0,
-                     a.rectOverride.empty() ? 0 : 1, fx0, fy0, fx1, fy1);
+                     g_hasForcedRect ? 1 : 0, fx0, fy0, fx1, fy1);
         std::fclose(f);
         std::printf("wrote %s\n", iniPath.c_str());
-        std::printf("copy it next to pool-overlay.exe (or pass --config)\n");
+        // The overlay reads pool-overlay.ini from its own directory; it has no
+        // --config flag, so the old hint promised an option that did not exist.
+        std::printf("copy it next to pool-overlay.exe\n");
     }
     return 0;
 }
 
-int main(int argc, char** argv) {
+int runMain(int argc, char** argv) {
     Args a = parseArgs(argc, argv);
 
     if (a.cmd == "version") {
@@ -910,7 +1076,10 @@ int main(int argc, char** argv) {
     }
 
     if (a.cmd == "demo") {
-        SynthScene scene = demoScene();
+        // The curated scene is the demo; --random renders a different layout
+        // per seed, which is what tests/fixtures/regenerate.sh uses to give the
+        // detection fixtures something varied to look at.
+        SynthScene scene = a.random ? randomScene(a.seed) : demoScene();
         Image img = renderSynth(scene, a.seed);
         std::string tablePath = (fs::path(a.out) / "table.png").string();
         fs::create_directories(a.out);
@@ -919,9 +1088,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("wrote %s\n", tablePath.c_str());
-        TableSpec table = scene.table;
-        table.pockets = TableSpec::standard().pockets;
-        return runPipeline(img, table, a.out, "table", a.maxRails, a.top, &scene);
+        // The rendered image IS this scene, so its table is the ground truth.
+        const TableSpec& table = scene.table;
+        return runPipeline(img, table, a.out, "table", a.maxRails, a.top, &scene,
+                           a);
     }
 
     if (a.cmd == "analyze") {
@@ -936,13 +1106,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
         }
-        TableSpec table = TableSpec::standard();
-        table.w = a.tableW;
-        table.h = a.tableH;
-        table.pockets = TableSpec::standard().pockets;
+        // TableSpec::make moves the six pockets with the field: resizing w/h
+        // alone left every pocket at its 900x450 position, so --table 1000x500
+        // solved shots into pockets that were no longer on the table.
+        TableSpec table = TableSpec::make(a.tableW, a.tableH);
         fs::path p(a.in);
         std::string base = p.stem().string();
-        return runPipeline(img, table, a.out, base, a.maxRails, a.top);
+        return runPipeline(img, table, a.out, base, a.maxRails, a.top, nullptr,
+                           a);
     }
 
     if (a.cmd == "simulate") {
@@ -957,10 +1128,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
         }
-        TableSpec table = TableSpec::standard();
-        table.w = a.tableW;
-        table.h = a.tableH;
-        table.pockets = TableSpec::standard().pockets;
+        // TableSpec::make moves the six pockets with the field: resizing w/h
+        // alone left every pocket at its 900x450 position, so --table 1000x500
+        // solved shots into pockets that were no longer on the table.
+        TableSpec table = TableSpec::make(a.tableW, a.tableH);
         fs::path p(a.in);
         std::string base = p.stem().string();
         return runSimulate(img, table, a.out, base, a);
@@ -978,25 +1149,32 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
         }
-        TableSpec table = TableSpec::standard();
-        table.w = a.tableW;
-        table.h = a.tableH;
-        table.pockets = TableSpec::standard().pockets;
+        // TableSpec::make moves the six pockets with the field: resizing w/h
+        // alone left every pocket at its 900x450 position, so --table 1000x500
+        // solved shots into pockets that were no longer on the table.
+        TableSpec table = TableSpec::make(a.tableW, a.tableH);
         fs::path p(a.in);
         std::string base = p.stem().string();
         return runTune(img, table, a.out, base, a);
     }
 
-    std::fprintf(stderr,
-                 "usage:\n"
-                 "  pool-trainer demo [--out DIR] [--seed N] [--max-rails N]\n"
-                 "  pool-trainer analyze <image> [--out DIR] [--table WxH]"
-                 " [--max-rails N] [--top N]\n"
-                 "  pool-trainer simulate <image> [--out DIR] [--table WxH]"
-                 " [--power P] [--contact DX,DY] [--dir DEG] [--shot N]"
-                 " [--max-rails N]\n"
-                 "  pool-trainer tune <image> [--rect x0,y0,x1,y1] [--ballr N]"
-                 " [--tols S] [--tolv V] [--no-strip] [--save]\n"
-                 "  pool-trainer version\n");
+    // No command, or an unknown one: print the usage. Running with no
+    // arguments used to exit 0 having done nothing at all.
+    printUsage(a.cmd.empty() && a.in.empty() ? stdout : stderr);
     return a.cmd.empty() ? (a.in.empty() ? 0 : 2) : 2;
+}
+
+int main(int argc, char** argv) {
+    // Last line of defence: a std::filesystem error, a bad_alloc or an
+    // exception from a helper that validates its input must produce a message
+    // and a non-zero exit code, not std::terminate (SIGABRT, exit 134).
+    try {
+        return runMain(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "error: unknown exception\n");
+        return 1;
+    }
 }
