@@ -13,6 +13,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -39,32 +42,52 @@ jobs:
           ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
 
       # TEMPORARY DIAGNOSTICS. The environment that produced this PR cannot
-      # download Actions logs (results-receiver.actions.githubusercontent.com is
-      # not reachable), so a red ctest step is opaque: all we get from the API
-      # is "exit code 8". Re-run every test binary and re-emit the output as a
-      # single check annotation, which IS readable through api.github.com.
-      # Delete this step once the suite is green on the runner.
-      - name: Report test failures as annotations
-        if: steps.ctest_step.outcome == 'failure'
+      # download Actions logs, and a check annotation turned out to be dropped,
+      # so a red ctest step is unreadable from here (all the API shows is "exit
+      # code 8"). Post the diagnostics as a PR comment instead, which IS
+      # reachable through api.github.com. Remove once the suite is green.
+      - name: Publish ctest diagnostics as a PR comment
+        if: steps.ctest_step.outcome == 'failure' && github.event_name == 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           {
             echo "### environment"
             c++ --version | head -1
             cmake --version | head -1
-            echo "### every test binary"
+            uname -a
+            echo
+            echo "### every test binary, run by hand"
             for b in build/pool_tests*; do
               [ -x "$b" ] || { echo "$b: NOT EXECUTABLE"; continue; }
               out="$("$b" 2>&1)"; rc=$?
               echo "--- $b exit=$rc"
-              if [ "$rc" != 0 ]; then echo "$out" | tail -n 30; else echo "$out" | tail -n 1; fi
+              if [ "$rc" != 0 ]; then echo "$out" | tail -n 40; else echo "$out" | tail -n 1; fi
             done
-            echo "### ctest summary"
-            grep -E "tests passed|tests failed|\*\*\*Failed" ctest.log | head -20
-          } > diag.txt 2>&1
+            echo
+            echo "### ctest --output-on-failure (tail)"
+            tail -n 120 ctest.log
+          } > diag.txt 2>&1 || true
           python3 - <<'PYEOF'
-          txt = open('diag.txt', encoding='utf-8', errors='replace').read()[:12000]
-          esc = txt.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-          print('::error title=ctest diagnostics::' + esc)
+          import json, os, urllib.request
+          body = open('diag.txt', encoding='utf-8', errors='replace').read()[:55000]
+          text = ('### ctest diagnostics (temporary step)\n\n'
+                  '<details><summary>runner output</summary>\n\n```\n'
+                  + body + '\n```\n\n</details>\n')
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['REPO']}/issues/{os.environ['PR']}/comments",
+              data=json.dumps({"body": text}).encode(),
+              headers={"Authorization": "Bearer " + os.environ['TOKEN'],
+                       "Accept": "application/vnd.github+json"},
+              method='POST')
+          try:
+              urllib.request.urlopen(req)
+              print('diagnostics comment posted')
+          except Exception as e:
+              print('could not post the comment:', e)
+              print(body[:6000])
           PYEOF
           exit 1
 
@@ -178,6 +201,9 @@ jobs:
     # buffer, solveKick(obj, {}) dereferencing an empty vector, a bad object
     # index reading past the ball list.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -202,32 +228,52 @@ jobs:
           ctest --test-dir build-asan --output-on-failure 2>&1 | tee ctest.log
 
       # TEMPORARY DIAGNOSTICS. The environment that produced this PR cannot
-      # download Actions logs (results-receiver.actions.githubusercontent.com is
-      # not reachable), so a red ctest step is opaque: all we get from the API
-      # is "exit code 8". Re-run every test binary and re-emit the output as a
-      # single check annotation, which IS readable through api.github.com.
-      # Delete this step once the suite is green on the runner.
-      - name: Report test failures as annotations
-        if: steps.ctest_step.outcome == 'failure'
+      # download Actions logs, and a check annotation turned out to be dropped,
+      # so a red ctest step is unreadable from here (all the API shows is "exit
+      # code 8"). Post the diagnostics as a PR comment instead, which IS
+      # reachable through api.github.com. Remove once the suite is green.
+      - name: Publish ctest diagnostics as a PR comment
+        if: steps.ctest_step.outcome == 'failure' && github.event_name == 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           {
             echo "### environment"
             c++ --version | head -1
             cmake --version | head -1
-            echo "### every test binary"
+            uname -a
+            echo
+            echo "### every test binary, run by hand"
             for b in build-asan/pool_tests*; do
               [ -x "$b" ] || { echo "$b: NOT EXECUTABLE"; continue; }
               out="$("$b" 2>&1)"; rc=$?
               echo "--- $b exit=$rc"
-              if [ "$rc" != 0 ]; then echo "$out" | tail -n 30; else echo "$out" | tail -n 1; fi
+              if [ "$rc" != 0 ]; then echo "$out" | tail -n 40; else echo "$out" | tail -n 1; fi
             done
-            echo "### ctest summary"
-            grep -E "tests passed|tests failed|\*\*\*Failed" ctest.log | head -20
-          } > diag.txt 2>&1
+            echo
+            echo "### ctest --output-on-failure (tail)"
+            tail -n 120 ctest.log
+          } > diag.txt 2>&1 || true
           python3 - <<'PYEOF'
-          txt = open('diag.txt', encoding='utf-8', errors='replace').read()[:12000]
-          esc = txt.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-          print('::error title=ctest diagnostics::' + esc)
+          import json, os, urllib.request
+          body = open('diag.txt', encoding='utf-8', errors='replace').read()[:55000]
+          text = ('### ctest diagnostics (temporary step)\n\n'
+                  '<details><summary>runner output</summary>\n\n```\n'
+                  + body + '\n```\n\n</details>\n')
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['REPO']}/issues/{os.environ['PR']}/comments",
+              data=json.dumps({"body": text}).encode(),
+              headers={"Authorization": "Bearer " + os.environ['TOKEN'],
+                       "Accept": "application/vnd.github+json"},
+              method='POST')
+          try:
+              urllib.request.urlopen(req)
+              print('diagnostics comment posted')
+          except Exception as e:
+              print('could not post the comment:', e)
+              print(body[:6000])
           PYEOF
           exit 1
 
