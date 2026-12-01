@@ -13,9 +13,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -35,65 +32,7 @@ jobs:
         run: cmake --build build -j 2
 
       - name: Unit tests
-        id: ctest_step
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
-
-      # TEMPORARY DIAGNOSTICS. The environment that produced this PR cannot
-      # download Actions logs, and a check annotation turned out to be dropped,
-      # so a red ctest step is unreadable from here (all the API shows is "exit
-      # code 8"). Post the diagnostics as a PR comment instead, which IS
-      # reachable through api.github.com. Remove once the suite is green.
-      - name: Publish ctest diagnostics as a PR comment
-        if: steps.ctest_step.outcome == 'failure' && github.event_name == 'pull_request'
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          {
-            echo "### environment"
-            c++ --version | head -1
-            cmake --version | head -1
-            uname -a
-            echo
-            echo "### every test binary, run by hand"
-            for b in build/pool_tests*; do
-              [ -x "$b" ] || { echo "$b: NOT EXECUTABLE"; continue; }
-              out="$("$b" 2>&1)"; rc=$?
-              echo "--- $b exit=$rc"
-              if [ "$rc" != 0 ]; then echo "$out" | tail -n 40; else echo "$out" | tail -n 1; fi
-            done
-            echo
-            echo "### ctest --output-on-failure (tail)"
-            tail -n 120 ctest.log
-          } > diag.txt 2>&1 || true
-          python3 - <<'PYEOF'
-          import json, os, urllib.request
-          body = open('diag.txt', encoding='utf-8', errors='replace').read()[:55000]
-          text = ('### ctest diagnostics (temporary step)\n\n'
-                  '<details><summary>runner output</summary>\n\n```\n'
-                  + body + '\n```\n\n</details>\n')
-          req = urllib.request.Request(
-              f"https://api.github.com/repos/{os.environ['REPO']}/issues/{os.environ['PR']}/comments",
-              data=json.dumps({"body": text}).encode(),
-              headers={"Authorization": "Bearer " + os.environ['TOKEN'],
-                       "Accept": "application/vnd.github+json"},
-              method='POST')
-          try:
-              urllib.request.urlopen(req)
-              print('diagnostics comment posted')
-          except Exception as e:
-              print('could not post the comment:', e)
-              print(body[:6000])
-          PYEOF
-          exit 1
-
-      - name: Fail the job if the tests failed
-        if: steps.ctest_step.outcome == 'failure'
-        run: exit 1
+        run: ctest --test-dir build --output-on-failure
 
       - name: Demo pipeline (generate -> detect -> solve -> annotate)
         run: ./build/pool-trainer demo --out artifacts
@@ -201,9 +140,6 @@ jobs:
     # buffer, solveKick(obj, {}) dereferencing an empty vector, a bad object
     # index reading past the ball list.
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -221,65 +157,7 @@ jobs:
         run: cmake --build build-asan -j 2
 
       - name: Unit tests under sanitizers
-        id: ctest_step
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          ctest --test-dir build-asan --output-on-failure 2>&1 | tee ctest.log
-
-      # TEMPORARY DIAGNOSTICS. The environment that produced this PR cannot
-      # download Actions logs, and a check annotation turned out to be dropped,
-      # so a red ctest step is unreadable from here (all the API shows is "exit
-      # code 8"). Post the diagnostics as a PR comment instead, which IS
-      # reachable through api.github.com. Remove once the suite is green.
-      - name: Publish ctest diagnostics as a PR comment
-        if: steps.ctest_step.outcome == 'failure' && github.event_name == 'pull_request'
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          {
-            echo "### environment"
-            c++ --version | head -1
-            cmake --version | head -1
-            uname -a
-            echo
-            echo "### every test binary, run by hand"
-            for b in build-asan/pool_tests*; do
-              [ -x "$b" ] || { echo "$b: NOT EXECUTABLE"; continue; }
-              out="$("$b" 2>&1)"; rc=$?
-              echo "--- $b exit=$rc"
-              if [ "$rc" != 0 ]; then echo "$out" | tail -n 40; else echo "$out" | tail -n 1; fi
-            done
-            echo
-            echo "### ctest --output-on-failure (tail)"
-            tail -n 120 ctest.log
-          } > diag.txt 2>&1 || true
-          python3 - <<'PYEOF'
-          import json, os, urllib.request
-          body = open('diag.txt', encoding='utf-8', errors='replace').read()[:55000]
-          text = ('### ctest diagnostics (temporary step)\n\n'
-                  '<details><summary>runner output</summary>\n\n```\n'
-                  + body + '\n```\n\n</details>\n')
-          req = urllib.request.Request(
-              f"https://api.github.com/repos/{os.environ['REPO']}/issues/{os.environ['PR']}/comments",
-              data=json.dumps({"body": text}).encode(),
-              headers={"Authorization": "Bearer " + os.environ['TOKEN'],
-                       "Accept": "application/vnd.github+json"},
-              method='POST')
-          try:
-              urllib.request.urlopen(req)
-              print('diagnostics comment posted')
-          except Exception as e:
-              print('could not post the comment:', e)
-              print(body[:6000])
-          PYEOF
-          exit 1
-
-      - name: Fail the job if the tests failed
-        if: steps.ctest_step.outcome == 'failure'
-        run: exit 1
+        run: ctest --test-dir build-asan --output-on-failure
 
       - name: CLI under sanitizers
         run: |

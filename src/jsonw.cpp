@@ -33,12 +33,15 @@ std::string jsonNum(double v, int prec) {
     if (prec > 17) prec = 17;
     char buf[64];
     // %.*f expands with the magnitude: 1e300 at prec 3 needs ~305 chars, so
-    // snprintf would silently TRUNCATE and emit a wrong number. Switch to
-    // %.*g only for magnitudes that cannot fit in the buffer; every real
-    // coordinate in this project is far below that bound, so output for
-    // valid data is byte-identical to before.
+    // snprintf would silently TRUNCATE and emit a wrong number (it returned the
+    // would-be length, and the buffer kept the first 63 digits). At |v| >= 1e15
+    // the requested decimals are below the double's own resolution anyway
+    // (ULP is 0.125 at 1e15 and 128 at 1e18), so print 17 significant digits
+    // instead: that always re-parses to the exact same double and never exceeds
+    // ~25 chars. Every real coordinate in this project is far below the bound,
+    // so output for valid data is byte-identical to before.
     if (std::fabs(v) >= 1e15)
-        std::snprintf(buf, sizeof(buf), "%.*g", prec + 2, v);
+        std::snprintf(buf, sizeof(buf), "%.17g", v);
     else
         std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
     return buf;

@@ -214,9 +214,27 @@ int main() {
             CHECK(isJson(t));
             double back = std::strtod(t.c_str(), nullptr);
             double scale = std::pow(10.0, prec);
+            double want = std::round(v * scale);
             // Rounding mode is the platform's (%.0f of 0.5 -> "0"), so the
-            // assertion is about truncation, not about tie rounding.
-            CHECK(std::fabs(back * scale - std::round(v * scale)) < 1.5);
+            // assertion is about truncation, not about tie rounding: allow one
+            // whole unit of the last printed decimal for that. On top of it the
+            // tolerance has to scale with the MAGNITUDE - at v*scale = 1e24 one
+            // ULP is 1.3e8, and a compiler that constant-folds std::round with
+            // MPFR (GCC 15 on ubuntu-latest does) lands on the other neighbour
+            // of 1e24 than the runtime product, so a fixed 1.5 failed on a value
+            // that re-parsed exactly and passed on GCC 12 and MinGW. Eight ULP
+            // is still ~1e-15 relative, orders of magnitude tighter than the
+            // truncation this check exists to catch.
+            double ulp = std::nextafter(std::fabs(want), INFINITY) - std::fabs(want);
+            double tol = 1.5 + 8.0 * ulp;
+            double diff = std::fabs(back * scale - want);
+            if (!(diff < tol)) {
+                std::printf("FAIL %s:%d  jsonNum(%.17g, %d) = \"%s\" re-parses "
+                            "to %.17g: diff %.6g, tol %.6g\n",
+                            __FILE__, __LINE__, v, prec, t.c_str(), back, diff,
+                            tol);
+                ++gFail;
+            }
         }
     }
 
