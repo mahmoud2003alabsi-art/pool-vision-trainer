@@ -16,6 +16,24 @@ TableSpec TableSpec::standard() {
     return t;
 }
 
+TableSpec TableSpec::make(double w, double h) {
+    TableSpec t = standard();
+    // Degenerate sizes fall back to the standard field rather than producing
+    // a table with pockets stacked on one point (callers pass CLI numbers).
+    if (!(w > 1.0) || !(h > 1.0)) return t;
+    t.w = w;
+    t.h = h;
+    t.pockets = {
+        {{0, 0},},        // top-left corner
+        {{w / 2, 0},},    // top side
+        {{w, 0},},        // top-right corner
+        {{0, h},},        // bottom-left corner
+        {{w / 2, h},},    // bottom side
+        {{w, h},},        // bottom-right corner
+    };
+    return t;
+}
+
 double segPointDist(const Vec2& a, const Vec2& b, const Vec2& p) {
     Vec2 ab = b - a;
     double l2 = ab.len2();
@@ -52,7 +70,7 @@ Vec2 reflectPoint(const Vec2& p, const Vec2& lp, const Vec2& ld) {
 double degBetween(const Vec2& u, const Vec2& v) {
     Vec2 un = u.norm(), vn = v.norm();
     double c = clampd(un.dot(vn), -1.0, 1.0);
-    return std::acos(c) * 180.0 / 3.14159265358979323846;
+    return std::acos(c) * 180.0 / kPi;
 }
 
 double clamp01(double v) { return clampd(v, 0.0, 1.0); }

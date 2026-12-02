@@ -11,7 +11,10 @@ namespace pool {
 namespace {
 
 // 3x5 font: 5 rows of 3 bits, MSB = leftmost pixel. Uppercase subset only.
-// Keys: characters we actually render on annotated images.
+// Keys: characters we actually render on annotated images. The alphabet is
+// COMPLETE: a missing key renders as blank while textSize() still charges 4
+// columns for it, so any new label silently lost letters and came out
+// mis-centered (J, Q and Z used to be missing).
 uint8_t glyphRow(char c, int row) {
     // clang-format off
     static const std::map<char, std::array<uint8_t, 5>> G = {
@@ -24,12 +27,14 @@ uint8_t glyphRow(char c, int row) {
         {'G', {0b011, 0b100, 0b101, 0b101, 0b011}},
         {'H', {0b101, 0b101, 0b111, 0b101, 0b101}},
         {'I', {0b111, 0b010, 0b010, 0b010, 0b111}},
+        {'J', {0b001, 0b001, 0b001, 0b101, 0b010}},
         {'K', {0b101, 0b101, 0b110, 0b101, 0b101}},
         {'L', {0b100, 0b100, 0b100, 0b100, 0b111}},
         {'M', {0b101, 0b111, 0b111, 0b101, 0b101}},
         {'N', {0b101, 0b111, 0b111, 0b111, 0b101}},
         {'O', {0b010, 0b101, 0b101, 0b101, 0b010}},
         {'P', {0b110, 0b101, 0b110, 0b100, 0b100}},
+        {'Q', {0b010, 0b101, 0b101, 0b101, 0b011}},
         {'R', {0b110, 0b101, 0b110, 0b101, 0b101}},
         {'S', {0b011, 0b100, 0b010, 0b001, 0b110}},
         {'T', {0b111, 0b010, 0b010, 0b010, 0b010}},
@@ -38,6 +43,7 @@ uint8_t glyphRow(char c, int row) {
         {'W', {0b101, 0b101, 0b111, 0b111, 0b101}},
         {'X', {0b101, 0b101, 0b010, 0b101, 0b101}},
         {'Y', {0b101, 0b101, 0b010, 0b010, 0b010}},
+        {'Z', {0b111, 0b001, 0b010, 0b100, 0b111}},
         {'0', {0b111, 0b101, 0b101, 0b101, 0b111}},
         {'1', {0b010, 0b110, 0b010, 0b010, 0b111}},
         {'2', {0b110, 0b001, 0b010, 0b100, 0b111}},
@@ -54,6 +60,24 @@ uint8_t glyphRow(char c, int row) {
         {':', {0b000, 0b010, 0b000, 0b010, 0b000}},
         {'%', {0b101, 0b001, 0b010, 0b100, 0b101}},
         {' ', {0b000, 0b000, 0b000, 0b000, 0b000}},
+        // Punctuation that shows up in labels, HUD lines and shot notes.
+        {'!', {0b010, 0b010, 0b010, 0b000, 0b010}},
+        {'?', {0b110, 0b001, 0b010, 0b000, 0b010}},
+        {'/', {0b001, 0b001, 0b010, 0b100, 0b100}},
+        {'(', {0b001, 0b010, 0b010, 0b010, 0b001}},
+        {')', {0b100, 0b010, 0b010, 0b010, 0b100}},
+        {'[', {0b011, 0b010, 0b010, 0b010, 0b011}},
+        {']', {0b110, 0b010, 0b010, 0b010, 0b110}},
+        {',', {0b000, 0b000, 0b000, 0b010, 0b100}},
+        {'+', {0b000, 0b010, 0b111, 0b010, 0b000}},
+        {'#', {0b101, 0b111, 0b101, 0b111, 0b101}},
+        {'<', {0b001, 0b010, 0b100, 0b010, 0b001}},
+        {'>', {0b100, 0b010, 0b001, 0b010, 0b100}},
+        {'*', {0b101, 0b010, 0b111, 0b010, 0b101}},
+        {';', {0b000, 0b010, 0b000, 0b010, 0b100}},
+        {'_', {0b000, 0b000, 0b000, 0b000, 0b111}},
+        {'\'', {0b010, 0b010, 0b000, 0b000, 0b000}},
+        {'"', {0b101, 0b101, 0b000, 0b000, 0b000}},
     };
     // clang-format on
     auto it = G.find(c);
@@ -99,11 +123,11 @@ void drawCircle(Image& img, Vec2 c, double r, Rgb ccol, int thick, bool filled) 
         return;
     }
     // Outline: walk the full circle, stamp "thick" pixels.
-    int steps = static_cast<int>(2 * 3.14159265 * r * 2);
+    int steps = static_cast<int>(2 * kPi * r * 2);
     if (steps < 8) steps = 8;
     int half = thick / 2;
     for (int i = 0; i < steps; ++i) {
-        double ang = i * 2 * 3.14159265358979323846 / steps;
+        double ang = i * 2 * kPi / steps;
         int x = static_cast<int>(c.x + r * std::cos(ang));
         int y = static_cast<int>(c.y + r * std::sin(ang));
         for (int dy = -half; dy <= half; ++dy)

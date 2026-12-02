@@ -1,6 +1,7 @@
 // synth.cpp — synthetic table renderer.
 #include "pool/synth.hpp"
 #include "pool/render.hpp"
+#include <algorithm>
 #include <cmath>
 #include <random>
 
@@ -37,13 +38,37 @@ SynthScene randomScene(unsigned seed) {
     SynthScene s;
     s.table = TableSpec::standard();
     const double R = s.table.ballR;
-    const char* solids[7] = {"yellow", "blue", "red", "purple",
+    // Ball number -> color: 1..7 solids and 9..15 stripes share the palette.
+    const char* colors[7] = {"yellow", "blue", "red", "purple",
                              "orange", "green", "maroon"};
-    const char* stripes[7] = {"yellow", "blue", "red", "purple",
-                              "orange", "green", "maroon"};
 
     auto rnd = [&](double lo, double hi) {
         return std::uniform_real_distribution<double>(lo, hi)(rng);
+    };
+
+    // Free spot at least `gap` from every ball already placed, inside the
+    // object-ball region. Random rejection first, then a deterministic grid
+    // walk: the old version could exhaust its tries and SILENTLY DROP a ball
+    // — worst case the whole scene came back without the 8-ball and with
+    // black.pos left at the origin.
+    const double x0 = s.table.w * 0.30, x1 = s.table.w - 3 * R;
+    const double y0 = 3 * R, y1 = s.table.h - 3 * R;
+    auto farEnough = [&](const Vec2& p, double gap) {
+        for (const auto& b : s.balls)
+            if (p.dist(b.pos) < gap) return false;
+        return true;
+    };
+    auto place = [&](double gap) {
+        for (int tries = 0; tries < 400; ++tries) {
+            Vec2 p{rnd(x0, x1), rnd(y0, y1)};
+            if (farEnough(p, gap)) return p;
+        }
+        for (int gy = 1; gy <= 6; ++gy)
+            for (int gx = 1; gx <= 9; ++gx) {
+                Vec2 p{x0 + (x1 - x0) * gx / 10.0, y0 + (y1 - y0) * gy / 7.0};
+                if (farEnough(p, gap)) return p;
+            }
+        return Vec2{(x0 + x1) * 0.5, (y0 + y1) * 0.5};
     };
 
     // Cue in the left half, object balls scattered on the right.
@@ -52,47 +77,38 @@ SynthScene randomScene(unsigned seed) {
     cue.pos = {rnd(3 * R, s.table.w * 0.45), rnd(3 * R, s.table.h - 3 * R)};
     s.balls.push_back(cue);
 
+    // Numbers are dealt WITHOUT replacement. The old per-ball random index
+    // could place two balls with the same number, which makes the demo's
+    // ground-truth match ambiguous and breaks the "id identifies the ball"
+    // contract the solver, the physics sim and the advice layer all rely on.
+    std::vector<int> deck;
+    for (int i = 1; i <= 7; ++i) deck.push_back(i);
+    for (int i = 9; i <= 15; ++i) deck.push_back(i);
+    // mt19937 on purpose: this is scene layout variety for the detection
+    // fixtures, not a secret. Nothing here needs cryptographic randomness (a
+    // static-analysis review point, answered once instead of per call site).
+    std::shuffle(deck.begin(), deck.end(), rng);
+
     int n = 4 + static_cast<int>(rng() % 4);  // 4..7 object balls
-    for (int i = 0; i < n; ++i) {
-        for (int tries = 0; tries < 200; ++tries) {
-            Vec2 p{rnd(s.table.w * 0.30, s.table.w - 3 * R),
-                   rnd(3 * R, s.table.h - 3 * R)};
-            bool ok = true;
-            for (const auto& b : s.balls)
-                if (p.dist(b.pos) < 2.6 * R) { ok = false; break; }
-            if (!ok) continue;
-            SceneBall nb;
-            bool stripe = (rng() % 2) == 1;
-            int idx = static_cast<int>(rng() % 7);
-            if (stripe) {
-                nb.number = idx + 9;
-                nb.kind = "stripe";
-                nb.color = stripes[idx];
-            } else {
-                nb.number = idx + 1;
-                nb.kind = "solid";
-                nb.color = solids[idx];
-            }
-            nb.pos = p;
-            s.balls.push_back(nb);
-            break;
-        }
+    for (int i = 0; i < n && i < static_cast<int>(deck.size()); ++i) {
+        const int num = deck[static_cast<size_t>(i)];
+        SceneBall nb;
+        nb.number = num;
+        nb.kind = num <= 7 ? "solid" : "stripe";
+        nb.color = colors[num <= 7 ? num - 1 : num - 9];
+        nb.pos = place(2.6 * R);
+        s.balls.push_back(nb);
     }
-    // Ensure the black ball exists.
+
+    // The black ball is ALWAYS present.
     SceneBall black;
     black.number = 8; black.kind = "black"; black.color = "black";
-    for (int tries = 0; tries < 300; ++tries) {
-        Vec2 p{rnd(s.table.w * 0.30, s.table.w - 3 * R),
-               rnd(3 * R, s.table.h - 3 * R)};
-        bool ok = true;
-        for (const auto& b : s.balls)
-            if (p.dist(b.pos) < 2.6 * R) { ok = false; break; }
-        if (ok) { black.pos = p; s.balls.push_back(black); break; }
-    }
+    black.pos = place(2.6 * R);
+    s.balls.push_back(black);
     return s;
 }
 
-Image renderSynth(const SynthScene& scene, unsigned noiseSeed) {
+Image renderSynth(const SynthScene& scene, unsigned noiseSeed, Rgb felt) {
     const TableSpec& t = scene.table;
     const int margin = 18;  // wood frame thickness in px
     Image img;
@@ -108,7 +124,7 @@ Image renderSynth(const SynthScene& scene, unsigned noiseSeed) {
             img.set(x, y, 84, 52, 24);
 
     // Felt with per-pixel noise (keeps the classifier honest).
-    const unsigned char fr = 34, fg = 138, fb = 84;
+    const unsigned char fr = felt.r, fg = felt.g, fb = felt.b;
     for (int y = margin; y < img.h - margin; ++y) {
         for (int x = margin; x < img.w - margin; ++x) {
             int nz = static_cast<int>(noiseRng() % 13) - 6;
@@ -135,8 +151,13 @@ Image renderSynth(const SynthScene& scene, unsigned noiseSeed) {
     const double R = t.ballR;
     for (const auto& b : scene.balls) {
         Vec2 c = toPx(b.pos);
-        // Shadow (dark felt tone — the detector treats it as felt).
-        drawCircle(img, c + Vec2{3, 4}, R * 1.02, {26, 96, 58}, 1, true);
+        // Shadow (dark felt tone — the detector treats it as felt), derived
+        // from the cloth colour so it stays "felt" on every table style.
+        drawCircle(img, c + Vec2{3, 4}, R * 1.02,
+                   Rgb{static_cast<unsigned char>(fr * 70 / 100),
+                       static_cast<unsigned char>(fg * 70 / 100),
+                       static_cast<unsigned char>(fb * 70 / 100)},
+                   1, true);
 
         Rgb col = ballColorRGB(b.color);
         if (b.kind == "stripe") {

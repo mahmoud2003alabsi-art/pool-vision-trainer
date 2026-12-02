@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace pool;
@@ -202,6 +204,168 @@ int main() {
         CHECK(!adv[0].scratch);
         CHECK(adv[0].shotIdx >= 0);
         CHECK(adv.size() <= 3);
+        // The ranking is a total order: tiers never go backwards and every
+        // shotIdx really indexes the shot list it was built from.
+        for (size_t i = 0; i < adv.size(); ++i) {
+            CHECK(adv[i].shotIdx >= 0 &&
+                  adv[i].shotIdx < static_cast<int>(shots.size()));
+            if (i + 1 < adv.size()) {
+                int ti = (adv[i].potsTarget && !adv[i].scratch)   ? 0
+                         : (adv[i].potsTarget ? 1 : 2);
+                int tj = (adv[i + 1].potsTarget && !adv[i + 1].scratch)   ? 0
+                         : (adv[i + 1].potsTarget ? 1 : 2);
+                CHECK(ti <= tj);
+                if (ti == tj)
+                    CHECK(adv[i].pSuccess + 0.02 >= adv[i + 1].pSuccess);
+            }
+        }
+    }
+
+    // 7. The spin preset search space: every preset must be DISTINCT. The
+    //    simulation is deterministic, so a repeated entry re-buys an
+    //    identical answer at full cost — two duplicates used to waste ~22% of
+    //    the advisor's inner loop (measured: 3.1 s per adviseShots call).
+    {
+        std::vector<std::pair<double, double>> pre = spinPresets();
+        CHECK(!pre.empty());
+        CHECK(pre.size() == 7);
+        CHECK(pre[0].first == 0.0 && pre[0].second == 0.0);  // stun first
+        for (size_t i = 0; i < pre.size(); ++i) {
+            CHECK(std::fabs(pre[i].first) <= 1.0);
+            CHECK(std::fabs(pre[i].second) <= 1.0);
+            for (size_t j = i + 1; j < pre.size(); ++j)
+                CHECK(std::fabs(pre[i].first - pre[j].first) > 1e-12 ||
+                      std::fabs(pre[i].second - pre[j].second) > 1e-12);
+        }
+        // Deterministic across calls (it is a fixed table, not a draw).
+        CHECK(spinPresets() == pre);
+        // Every preset maps onto a documented label.
+        for (const auto& p : pre) {
+            const std::string lbl = spinLabel(p.first, p.second);
+            CHECK(lbl == "stun" || lbl == "draw" || lbl == "follow" ||
+                  lbl == "stun + left english" ||
+                  lbl == "stun + right english" ||
+                  lbl == "draw + left english" ||
+                  lbl == "draw + right english" ||
+                  lbl == "follow + left english" ||
+                  lbl == "follow + right english");
+        }
+    }
+
+    // 8. No executable recipe => power 0 AND the Monte-Carlo is skipped.
+    //    adviseShots() discards a power-0 candidate immediately, so running
+    //    the ~200-simulation probability model for it was pure waste — and on
+    //    a crowded table most solved shots have no recipe, which is exactly
+    //    where the advisor used to spend 3+ seconds per frame.
+    {
+        // Object ball hugging the cushion with the cue on the wrong side: the
+        // solver produces a shot but no preset can pot it.
+        auto balls = cueObj(120, 225, 880, 20);
+        Solver s(tbl(), balls, 0);
+        std::vector<Shot> shots = s.allShots();
+        bool sawHopeless = false;
+        for (const auto& sh : shots) {
+            ShotAdvice a = adviseShot(tbl(), balls, sh, 0, 0);
+            CHECK(a.power >= 0.0 && a.power <= 1.0);
+            if (a.power <= 0.0) {
+                sawHopeless = true;
+                CHECK(a.pSuccess == 0.0);      // never simulated
+                CHECK(a.sim.final.empty());    // no outcome carried out
+                CHECK(!a.potsTarget);
+            }
+        }
+        CHECK(sawHopeless);
+        // ...and such shots never reach the caller's list.
+        std::vector<ShotAdvice> adv = adviseShots(tbl(), balls, shots, 0, 3);
+        for (const auto& a : adv) CHECK(a.power > 0.0);
+
+        // An explicitly impossible shot: a hand-built infeasible Shot.
+        Shot bad;
+        bad.feasible = false;
+        bad.objectIdx = 1;
+        bad.pocketIdx = 4;
+        bad.typeName = "direct";
+        ShotAdvice a = adviseShot(tbl(), balls, bad, 0, 0);
+        CHECK(a.power == 0.0);
+        CHECK(a.objId == -1);
+    }
+
+    // 9. Index validation: the advice layer is called with detector output,
+    //    so a bad cueIdx/objectIdx must degrade to "no advice", never read
+    //    outside the ball list.
+    {
+        auto balls = cueObj(450, 320, 450, 390);
+        Solver s(tbl(), balls, 0);
+        Shot shot = s.solveDirect(1, 4);
+        CHECK(shot.feasible);
+        for (int bad : {-1, 2, 5, 1000}) {
+            ShotAdvice a = adviseShot(tbl(), balls, shot, bad, 0);
+            CHECK(a.power == 0.0);
+            CHECK(a.objId == -1);
+        }
+        Shot oob = shot;
+        oob.objectIdx = 99;
+        CHECK(adviseShot(tbl(), balls, oob, 0, 0).power == 0.0);
+        Shot neg = shot;
+        neg.objectIdx = -5;
+        CHECK(adviseShot(tbl(), balls, neg, 0, 0).power == 0.0);
+        // adviseShots with a bad cue index returns nothing at all.
+        std::vector<Shot> shots = {shot};
+        CHECK(adviseShots(tbl(), balls, shots, -1, 3).empty());
+        CHECK(adviseShots(tbl(), balls, shots, 99, 3).empty());
+        CHECK(adviseShots(tbl(), {}, shots, 0, 3).empty());
+        // maxShots <= 0 is clamped to one recipe, never to "all of them".
+        CHECK(adviseShots(tbl(), balls, shots, 0, 0).size() <= 1);
+        CHECK(adviseShots(tbl(), balls, shots, 0, -3).size() <= 1);
+        // shotIdx is passed through unchanged.
+        ShotAdvice a = adviseShot(tbl(), balls, shot, 0, 42);
+        CHECK(a.shotIdx == 42);
+        CHECK(adviseShot(tbl(), balls, shot, 0).shotIdx == -1);
+    }
+
+    // 10. PhysicsParams reaches the advisor. A tuned model (a slower table,
+    //     stickier cloth) must change the recipe instead of being ignored:
+    //     advice used to hardcode PhysicsParams{} for both the search and the
+    //     success probability.
+    {
+        auto balls = cueObj(450, 320, 450, 390);
+        Solver s(tbl(), balls, 0);
+        Shot shot = s.solveDirect(1, 4);
+        ShotAdvice def = adviseShot(tbl(), balls, shot, 0, 0);
+        CHECK(def.power > 0.0);
+        CHECK(def.potsTarget);
+
+        PhysicsParams sticky;
+        sticky.frictionDecel = 1e6;  // nothing can reach a pocket
+        ShotAdvice none = adviseShot(tbl(), balls, shot, 0, 0, sticky);
+        CHECK(none.power == 0.0);
+        CHECK(!none.potsTarget);
+
+        PhysicsParams tinyJaws;
+        tinyJaws.pocketCapture = 0.5;
+        CHECK(adviseShot(tbl(), balls, shot, 0, 0, tinyJaws).power == 0.0);
+
+        // A faster table needs LESS power for the same pot.
+        PhysicsParams fast;
+        fast.maxShotSpeed = 3000.0;
+        ShotAdvice f = adviseShot(tbl(), balls, shot, 0, 0, fast);
+        CHECK(f.power > 0.0);
+        CHECK(f.power <= def.power);
+        CHECK(f.potsTarget);
+
+        // The default argument must equal passing the defaults explicitly.
+        ShotAdvice expl =
+            adviseShot(tbl(), balls, shot, 0, 0, PhysicsParams());
+        CHECK_NEAR(expl.power, def.power, 1e-12);
+        CHECK_NEAR(expl.pSuccess, def.pSuccess, 1e-12);
+
+        // adviseShots threads the same params through.
+        std::vector<Shot> shots = {shot};
+        CHECK(adviseShots(tbl(), balls, shots, 0, 3, sticky).empty());
+        std::vector<ShotAdvice> advFast =
+            adviseShots(tbl(), balls, shots, 0, 3, fast);
+        CHECK(advFast.size() == 1);
+        CHECK_NEAR(advFast[0].power, f.power, 1e-12);
     }
 
     std::printf("advice tests: %d checks passed\n", g_checks);

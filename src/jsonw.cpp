@@ -29,8 +29,21 @@ std::string jsonEscape(const std::string& s) {
 
 std::string jsonNum(double v, int prec) {
     if (!std::isfinite(v)) return "null";
+    if (prec < 0) prec = 0;
+    if (prec > 17) prec = 17;
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    // %.*f expands with the magnitude: 1e300 at prec 3 needs ~305 chars, so
+    // snprintf would silently TRUNCATE and emit a wrong number (it returned the
+    // would-be length, and the buffer kept the first 63 digits). At |v| >= 1e15
+    // the requested decimals are below the double's own resolution anyway
+    // (ULP is 0.125 at 1e15 and 128 at 1e18), so print 17 significant digits
+    // instead: that always re-parses to the exact same double and never exceeds
+    // ~25 chars. Every real coordinate in this project is far below the bound,
+    // so output for valid data is byte-identical to before.
+    if (std::fabs(v) >= 1e15)
+        std::snprintf(buf, sizeof(buf), "%.17g", v);
+    else
+        std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
     return buf;
 }
 
@@ -68,6 +81,9 @@ JsonWriter& JsonWriter::beginObj(const std::string& key) {
 }
 
 JsonWriter& JsonWriter::endObj() {
+    // Unbalanced calls used to pop from empty vectors (UB). Ignore them and
+    // leave the stream untouched rather than corrupting the process.
+    if (needComma_.empty() || !isObj_.back()) return *this;
     os_ << "}";
     isObj_.pop_back();
     needComma_.pop_back();
@@ -84,6 +100,7 @@ JsonWriter& JsonWriter::beginArr(const std::string& key) {
 }
 
 JsonWriter& JsonWriter::endArr() {
+    if (needComma_.empty() || isObj_.back()) return *this;  // unbalanced: ignore
     os_ << "]";
     isObj_.pop_back();
     needComma_.pop_back();

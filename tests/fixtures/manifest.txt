@@ -1,0 +1,69 @@
+# pool-vision-trainer detection fixtures - expectations for
+# tests/test_fixtures.cpp. Regenerate with:
+#   tests/fixtures/regenerate.sh
+# Recorded from the detector itself: these are its CURRENT numbers on
+# seeded synthetic scenes, not a hand-verified ideal. A failure here
+# means src/vision.cpp changed what the detector sees; decide whether
+# that is intended and regenerate, or revert it.
+
+fixture table_demo.png
+w 936
+h 486
+felt 16.0 16.0 920.0 470.0
+ballr 11.85
+stick 0
+balls 6
+ball 0 398.0 138.0
+ball 1 438.0 348.0
+ball 3 538.0 198.0
+ball 8 718.0 398.0
+ball 9 318.0 138.0
+ball 12 638.0 368.0
+end
+
+fixture table_seed1.png
+w 936
+h 486
+felt 16.0 16.0 920.0 470.0
+ballr 11.98
+stick 0
+balls 6
+ball 0 421.9 406.5
+ball 3 518.5 307.2
+ball 4 605.4 399.5
+ball 8 559.5 216.8
+ball 11 551.4 140.8
+ball 15 474.1 252.3
+end
+
+fixture table_seed2.png
+w 936
+h 486
+felt 16.0 16.0 920.0 470.0
+ballr 11.97
+stick 0
+balls 6
+ball 0 122.3 406.2
+ball 1 703.2 99.4
+ball 5 774.0 312.3
+ball 8 393.2 420.5
+ball 12 715.5 151.7
+ball 15 612.5 207.9
+end
+
+fixture table_seed3.png
+w 936
+h 486
+felt 16.0 16.0 920.0 470.0
+ballr 11.98
+stick 0
+balls 8
+ball 0 80.2 371.5
+ball 1 742.8 422.1
+ball 4 343.6 316.6
+ball 5 374.4 225.3
+ball 7 416.1 187.7
+ball 8 470.0 275.7
+ball 11 312.2 147.7
+ball 12 580.6 399.2
+end

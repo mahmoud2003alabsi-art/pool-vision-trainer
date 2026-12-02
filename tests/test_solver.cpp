@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 using namespace pool;
@@ -79,7 +80,7 @@ int main() {
         double R = t.ballR;
         // Aim direction (1,0). Ghost at 50 px ahead of the cue.
         Vec2 ghost{250, 300};
-        Vec2 dir{std::cos(30 * 3.14159265 / 180), std::sin(30 * 3.14159265 / 180)};
+        Vec2 dir{std::cos(30 * kPi / 180), std::sin(30 * kPi / 180)};
         balls[1].pos = ghost + dir * (2 * R);  // object center
         // Pocket along dir.
         t.pockets[5].pos = balls[1].pos + dir * 150;
@@ -252,6 +253,209 @@ int main() {
         Solver solver(t, balls, 0);
         Shot s = solver.solveDirect(1, 3);
         expectTrue(!s.feasible, "impossible cut rejected");
+    }
+
+    // ---------------- input guards ----------------
+    // Every public solver entry point takes indices that ultimately come from
+    // the detector or from a CLI flag. They used to be subscripted unchecked:
+    // a bad object index read past the end of the ball list and
+    // solveKick(obj, {}) dereferenced hits.back() on an EMPTY vector (SEGV).
+    {
+        TableSpec t = stdTable();
+        std::vector<Ball> balls(2);
+        balls[0].id = 0; balls[0].kind = "cue";   balls[0].pos = {380, 120};
+        balls[1].id = 3; balls[1].kind = "solid"; balls[1].pos = {520, 180};
+        Solver solver(t, balls, 0);
+
+        // Out-of-range / negative object index.
+        for (int bad : {-1, 2, 5, 1000}) {
+            Shot s = solver.solveDirect(bad, 0);
+            expectTrue(!s.feasible, "direct: bad object index rejected");
+            Shot b = solver.solveBank(bad, 0, {1});
+            expectTrue(!b.feasible, "bank: bad object index rejected");
+            Shot k = solver.solveKick(bad, {1});
+            expectTrue(!k.feasible, "kick: bad object index rejected");
+        }
+        // Out-of-range / negative pocket index.
+        for (int bad : {-1, 6, 99}) {
+            Shot s = solver.solveDirect(1, bad);
+            expectTrue(!s.feasible, "direct: bad pocket index rejected");
+            Shot b = solver.solveBank(1, bad, {1});
+            expectTrue(!b.feasible, "bank: bad pocket index rejected");
+        }
+        // Object == cue is not a shot.
+        expectTrue(!solver.solveDirect(0, 0).feasible, "direct: cue as object");
+        expectTrue(!solver.solveBank(0, 0, {1}).feasible, "bank: cue as object");
+        expectTrue(!solver.solveKick(0, {1}).feasible, "kick: cue as object");
+        // Bad rail indices (only 0..3 exist).
+        for (const std::vector<int>& rails :
+             {std::vector<int>{-1}, std::vector<int>{4}, std::vector<int>{0, 9},
+              std::vector<int>{7, 2}}) {
+            expectTrue(!solver.solveBank(1, 0, rails).feasible,
+                       "bank: bad rail index rejected");
+            expectTrue(!solver.solveKick(1, rails).feasible,
+                       "kick: bad rail index rejected");
+        }
+        // THE regression: an empty rail list. Used to segfault.
+        Shot k0 = solver.solveKick(1, {});
+        expectTrue(!k0.feasible, "kick with no rails rejected");
+        expectTrue(k0.note == "kick needs a rail", "kick empty-rail note");
+        // Empty rails for a bank shot: legal (it degenerates to a straight
+        // path), but it must not crash either.
+        solver.solveBank(1, 0, {});
+        // A valid kick still works after all the guards.
+        expectTrue(solver.solveKick(1, {1}).typeName == "kick", "kick type");
+    }
+
+    // No cue ball / cue index out of range: allShots() and every solver must
+    // degrade to "nothing feasible" instead of reading balls_[-1].
+    {
+        TableSpec t = stdTable();
+        std::vector<Ball> balls(2);
+        balls[0].kind = "cue";   balls[0].pos = {380, 120};
+        balls[1].kind = "solid"; balls[1].pos = {520, 180};
+
+        Solver none(t, balls, -1);
+        expectTrue(none.allShots().empty(), "cueIdx -1 yields no shots");
+        expectTrue(!none.solveDirect(1, 0).feasible, "cueIdx -1 direct");
+        expectTrue(!none.solveKick(1, {1}).feasible, "cueIdx -1 kick");
+
+        Solver oob(t, balls, 7);
+        expectTrue(oob.allShots().empty(), "cueIdx out of range yields nothing");
+        expectTrue(!oob.solveDirect(1, 0).feasible, "cueIdx out of range direct");
+        expectTrue(!oob.solveBank(1, 0, {1}).feasible, "cueIdx out of range bank");
+        expectTrue(!oob.solveKick(1, {1}).feasible, "cueIdx out of range kick");
+
+        // Empty ball list at all.
+        Solver empty(t, {}, 0);
+        expectTrue(empty.allShots().empty(), "no balls yields no shots");
+        expectTrue(!empty.solveDirect(0, 0).feasible, "no balls direct");
+        expectTrue(!empty.solveKick(0, {0}).feasible, "no balls kick");
+
+        // A table with no pockets (a malformed TableSpec from a bad --table).
+        // Kicks do not need a pocket, so they may survive; potting shots must
+        // not be invented out of a pocket that does not exist.
+        TableSpec noPk = stdTable();
+        noPk.pockets.clear();
+        Solver np(noPk, balls, 0);
+        for (const auto& s : np.allShots())
+            expectTrue(s.typeName == "kick",
+                       "pocketless table yields kicks only");
+        expectTrue(!np.solveDirect(1, 0).feasible, "pocketless table direct");
+        expectTrue(!np.solveBank(1, 0, {1}).feasible, "pocketless table bank");
+    }
+
+    // ---------------- TableSpec::make ----------------
+    // --table WxH must move the pockets with the field: the old code resized
+    // w/h only and left all six pockets at the 900x450 positions, so every
+    // solver path aimed at a pocket that no longer existed.
+    {
+        TableSpec a = TableSpec::make(900, 450);
+        TableSpec ref = TableSpec::standard();
+        expectNear(a.w, ref.w, 1e-9, "make(900,450).w");
+        expectNear(a.h, ref.h, 1e-9, "make(900,450).h");
+        expectTrue(a.pockets.size() == 6, "make keeps six pockets");
+        for (size_t i = 0; i < a.pockets.size(); ++i) {
+            expectNear(a.pockets[i].pos.x, ref.pockets[i].pos.x, 1e-9,
+                       "make(900,450) pocket x");
+            expectNear(a.pockets[i].pos.y, ref.pockets[i].pos.y, 1e-9,
+                       "make(900,450) pocket y");
+        }
+
+        TableSpec big = TableSpec::make(1000, 500);
+        expectNear(big.w, 1000.0, 1e-9, "make(1000,500).w");
+        expectNear(big.h, 500.0, 1e-9, "make(1000,500).h");
+        // TL, TC, TR, BL, BC, BR — every anchor follows the new field.
+        expectNear(big.pockets[0].pos.x, 0.0, 1e-9, "TL x");
+        expectNear(big.pockets[0].pos.y, 0.0, 1e-9, "TL y");
+        expectNear(big.pockets[1].pos.x, 500.0, 1e-9, "TC x");
+        expectNear(big.pockets[2].pos.x, 1000.0, 1e-9, "TR x");
+        expectNear(big.pockets[3].pos.y, 500.0, 1e-9, "BL y");
+        expectNear(big.pockets[4].pos.x, 500.0, 1e-9, "BC x");
+        expectNear(big.pockets[4].pos.y, 500.0, 1e-9, "BC y");
+        expectNear(big.pockets[5].pos.x, 1000.0, 1e-9, "BR x");
+        // Radii stay standard: the logical field is a projection target.
+        expectNear(big.ballR, ref.ballR, 1e-9, "ballR unchanged");
+        expectNear(big.pocketR, ref.pocketR, 1e-9, "pocketR unchanged");
+
+        // Degenerate and hostile sizes fall back to the standard field
+        // instead of stacking all six pockets on one point.
+        const std::vector<std::pair<double, double>> bad = {
+            {0, 0}, {-900, -450}, {1, 1}, {1000, 0}, {0, 1000},
+            {std::nan(""), std::nan("")}, {std::nan(""), 450}};
+        for (const auto& wh : bad) {
+            TableSpec d = TableSpec::make(wh.first, wh.second);
+            expectNear(d.w, ref.w, 1e-9, "degenerate make keeps standard w");
+            expectNear(d.h, ref.h, 1e-9, "degenerate make keeps standard h");
+            expectTrue(d.pockets.size() == 6, "degenerate make keeps pockets");
+        }
+
+        // A solver on the resized table still finds its pockets.
+        std::vector<Ball> balls(2);
+        balls[0].kind = "cue";   balls[0].pos = {500, 250};
+        balls[1].kind = "solid"; balls[1].pos = {500, 400};
+        Solver s(big, balls, 0);
+        Shot shot = s.solveDirect(1, 4);  // bottom-center at (500, 500)
+        expectTrue(shot.feasible, "resized table: direct pot into BC pocket");
+    }
+
+    // 9. firstBallOnRay: which ball a direction (the game's guideline, a manual
+    //    --dir) is actually aimed at. The auto-power search needs this target;
+    //    without it minPotPower() reported the lowest power that pots ANY ball
+    //    along the line.
+    {
+        auto ball = [](int id, double x, double y, double r) {
+            Ball b;
+            b.id = id;
+            b.pos = {x, y};
+            b.r = r;
+            return b;
+        };
+        std::vector<Ball> bs = {ball(0, 100, 100, 12),   // cue
+                                ball(3, 300, 100, 12),   // straight ahead (+x)
+                                ball(9, 100, 300, 12)};  // straight below (+y)
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {1, 0}, 0) == 1,
+                   "ray along +x finds the ball ahead");
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {0, 1}, 0) == 2,
+                   "ray along +y finds the other ball");
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {-1, 0}, 0) == -1,
+                   "nothing behind the origin");
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {0.7071, -0.7071}, 0) == -1,
+                   "a ray between the two balls hits neither");
+
+        // The mover's radius counts: 12 + 12 = 24, so a ray passing 20 units
+        // above the target still contacts it, and one passing 30 above does not.
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {1, 0.1}, 0) == 1,
+                   "grazing ray inside the combined radius still contacts");
+        expectTrue(firstBallOnRay(bs, {100, 60}, {1, 0}, 0) == -1,
+                   "ray 40 above the target line misses (combined radius 24)");
+
+        // Nearest ball wins when two sit on the same ray.
+        std::vector<Ball> row = {ball(0, 0, 0, 12), ball(7, 400, 0, 12),
+                                 ball(11, 200, 0, 12)};
+        expectTrue(firstBallOnRay(row, row[0].pos, {1, 0}, 0) == 2,
+                   "the nearer of two collinear balls wins");
+
+        // skipIdx also supplies the mover radius: with no skip the test is
+        // against each ball's own radius only.
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {1, 0}) == 0,
+                   "without a skip index the cue ball itself is a candidate");
+
+        // A frozen ball (the origin is already inside it) is the nearest hit.
+        std::vector<Ball> frozen = {ball(0, 100, 100, 12), ball(5, 108, 100, 12)};
+        expectTrue(firstBallOnRay(frozen, frozen[0].pos, {1, 0}, 0) == 1,
+                   "an overlapping ball is returned, not skipped");
+
+        // Hostile input must not crash or divide by zero.
+        expectTrue(firstBallOnRay({}, {0, 0}, {1, 0}, -1) == -1,
+                   "empty ball list");
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {0, 0}, 0) >= 0,
+                   "zero direction falls back to +x instead of dividing by 0");
+        expectTrue(firstBallOnRay(bs, bs[0].pos, {1, 0}, 99) == 0,
+                   "an out-of-range skip index excludes nothing");
+        std::vector<Ball> zero = {ball(0, 0, 0, 0), ball(1, 100, 0, 0)};
+        expectTrue(firstBallOnRay(zero, zero[0].pos, {1, 0}, 0) == -1,
+                   "zero radii cannot contact anything");
     }
 
     std::printf("ALL TESTS PASSED (%d checks)\n", g_checks);

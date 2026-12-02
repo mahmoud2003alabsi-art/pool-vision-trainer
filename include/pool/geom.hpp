@@ -9,6 +9,11 @@
 
 namespace pool {
 
+// One definition of pi for the whole project. Every translation unit used to
+// carry its own literal (and its own local `constexpr double kPi`), which is
+// how a 8-digit copy in render.cpp survived next to 21-digit ones elsewhere.
+inline constexpr double kPi = 3.14159265358979323846;
+
 struct Vec2 {
     double x = 0, y = 0;
     Vec2() = default;
@@ -53,6 +58,13 @@ struct TableSpec {
     double pocketR = 22;
     std::vector<Pocket> pockets;
     static TableSpec standard();  // 6 pockets: 4 corners + 2 side midpoints
+
+    // standard() resized to (w, h): the six pocket anchors are re-laid out
+    // for the new field, so a custom logical size never keeps pockets at the
+    // 900x450 positions. Ball/pocket RADII stay at the standard values — the
+    // logical field is a projection target, not a different physical table
+    // (same convention as the live overlay's rebuildTable()).
+    static TableSpec make(double w, double h);
 };
 
 // ----- helpers -----------------------------------------------------------

@@ -40,6 +40,103 @@ jobs:
       - name: Round-trip (analyze the generated table image)
         run: ./build/pool-trainer analyze artifacts/table.png --out artifacts/roundtrip
 
+      # Video-responsiveness probe: a synthetic 60 fps clip plus an image loop.
+      # The overlay pays the detect cost per captured frame, so a latency
+      # regression here is a gameplay regression; CI prints the percentiles
+      # and fails on any crash in the bench path.
+      - name: Bench (synthetic video + image loop)
+        run: |
+          ./build/pool-trainer bench --frames 90
+          ./build/pool-trainer bench artifacts/table.png --frames 20
+
+      # simulate and tune have their own argument handling, their own detection
+      # overrides and their own output writers; CI used to run neither, so a
+      # crash or a silently ignored flag in those paths reached releases.
+      - name: Simulate (auto power from the frame)
+        run: ./build/pool-trainer simulate artifacts/table.png --out artifacts/sim
+
+      - name: Simulate (explicit power + draw contact)
+        run: >
+          ./build/pool-trainer simulate artifacts/table.png --out artifacts/sim2
+          --power 0.6 --contact 0,-0.5
+
+      - name: Simulate (manual aim, negative degrees)
+        run: >
+          ./build/pool-trainer simulate artifacts/table.png --out artifacts/sim3
+          --dir -35
+
+      - name: Simulate (solver shot 2 on a resized table)
+        run: >
+          ./build/pool-trainer simulate artifacts/table.png --out artifacts/sim4
+          --shot 2 --table 1000x500
+
+      - name: Tune (calibration overrides + --save)
+        run: >
+          ./build/pool-trainer tune artifacts/table.png --out artifacts/tune
+          --ballr 12 --tols 0.2 --tolv 0.3 --save
+
+      - name: Tune (forced rect inside the image)
+        run: >
+          ./build/pool-trainer tune artifacts/table.png --out artifacts/tune2
+          --rect 10,10,900,470
+
+      - name: Analyze (locked felt boundary, one recipe)
+        run: >
+          ./build/pool-trainer analyze artifacts/table.png --out artifacts/felt
+          --felt 16,16,920,470 --top 1
+
+      - name: CLI help
+        run: ./build/pool-trainer --help
+
+      # The CLI contract: a bad argument is a usage error (exit 2), a pipeline
+      # failure is exit 1, and neither may abort the process. Malformed numbers
+      # used to escape std::stod as std::terminate -> SIGABRT (exit 134) with no
+      # message, and a short --rect fed uninitialized stack memory to the
+      # detector.
+      - name: Bad arguments exit cleanly
+        run: |
+          set -u
+          fail=0
+          check() {  # expected_code description command...
+            want="$1"; desc="$2"; shift 2
+            set +e
+            out="$("$@" 2>&1)"; got=$?
+            set -e
+            if [ "$got" != "$want" ]; then
+              echo "FAIL [$desc]: exit $got, want $want"
+              echo "$out"
+              fail=1
+            else
+              echo "ok   [$desc] exit $got"
+            fi
+          }
+          T=artifacts/table.png
+          check 2 "malformed --power"  ./build/pool-trainer analyze "$T" --power abc
+          check 2 "malformed --seed"   ./build/pool-trainer demo --seed xyz
+          check 2 "malformed --table"  ./build/pool-trainer analyze "$T" --table 900x
+          check 2 "malformed --rails"  ./build/pool-trainer analyze "$T" --max-rails lots
+          check 2 "short --rect"       ./build/pool-trainer tune "$T" --rect 100,100
+          check 2 "short --felt"       ./build/pool-trainer analyze "$T" --felt 1,2
+          check 2 "unknown option"     ./build/pool-trainer analyze "$T" --nope
+          check 2 "missing value"      ./build/pool-trainer analyze "$T" --top
+          check 2 "negative --seed"    ./build/pool-trainer demo --seed -5
+          check 2 "--power out of range" ./build/pool-trainer analyze "$T" --power 5
+          check 2 "inverted --rect"    ./build/pool-trainer tune "$T" --rect 900,470,10,10
+          check 2 "--ballr too small"  ./build/pool-trainer analyze "$T" --ballr 0.5
+          check 2 "--max-rails too big" ./build/pool-trainer analyze "$T" --max-rails 40
+          check 2 "--table too small"  ./build/pool-trainer analyze "$T" --table 50x50
+          check 1 "rect outside image" ./build/pool-trainer tune "$T" --rect 9000,9000,9100,9100
+          check 1 "felt outside image" ./build/pool-trainer analyze "$T" --felt -9000,-9000,-8000,-8000
+          check 1 "missing image"      ./build/pool-trainer analyze does-not-exist.png
+          # -950 was the old "unset" sentinel; taken as an angle it is 130
+          # degrees, so simulate used to answer confidently for an aim the user
+          # never asked for.
+          check 2 "--dir out of range" ./build/pool-trainer simulate "$T" --dir -950
+          check 2 "--frames zero"      ./build/pool-trainer bench --frames 0
+          check 2 "--cloth unknown"    ./build/pool-trainer bench --cloth pink
+          check 2 "missing command arg" ./build/pool-trainer analyze
+          exit $fail
+
       - name: Collect executables into artifacts
         run: |
           cp build/pool-trainer* artifacts/
@@ -50,3 +147,78 @@ jobs:
         with:
           name: pool-trainer-${{ runner.os }}
           path: artifacts
+
+  sanitizers:
+    # ASan + UBSan over the whole suite and every CLI command. This is the job
+    # that catches the out-of-bounds reads a release build only sometimes turns
+    # into a crash: an unclamped --rect walking off the end of the image
+    # buffer, solveKick(obj, {}) dereferencing an empty vector, a bad object
+    # index reading past the ball list.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure (ASan + UBSan)
+        run: >
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined
+          -fno-omit-frame-pointer -fno-sanitize-recover=all"
+
+      - name: Build
+        run: cmake --build build-asan -j 2
+
+      - name: Unit tests under sanitizers
+        run: ctest --test-dir build-asan --output-on-failure
+
+      - name: CLI under sanitizers
+        run: |
+          set -eu
+          export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+          export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          ./build-asan/pool-trainer demo --out asan-artifacts
+          ./build-asan/pool-trainer analyze asan-artifacts/table.png \
+            --out asan-artifacts/roundtrip
+          # --top 8 walks every arrow colour: shotColor() indexed a 3-entry
+          # palette with `i & 3`, so rank 3 read past its end (UBSan caught it
+          # here; the default --top 3 never reaches index 3).
+          ./build-asan/pool-trainer analyze asan-artifacts/table.png \
+            --out asan-artifacts/roundtrip8 --top 8
+          ./build-asan/pool-trainer simulate asan-artifacts/table.png \
+            --out asan-artifacts/sim --power 0.7 --contact 0,-0.4
+          # A manual aim takes the firstBallOnRay() branch (target read off the
+          # line) instead of the solver/guideline one.
+          ./build-asan/pool-trainer simulate asan-artifacts/table.png \
+            --out asan-artifacts/sim-dir --dir 25
+          # The video probe under ASan/UBSan: moving-ball frames exercise the
+          # detection paths a static fixture never reaches.
+          ./build-asan/pool-trainer bench --frames 24
+          ./build-asan/pool-trainer tune asan-artifacts/table.png \
+            --out asan-artifacts/tune --save --ballr 12
+          # Hostile inputs must produce a clean error (exit 1), never a signal.
+          set +e
+          ./build-asan/pool-trainer analyze asan-artifacts/table.png \
+            --out asan-artifacts/bad --felt 9000,9000,9100,9100
+          code=$?
+          set -e
+          if [ "$code" != 1 ]; then
+            echo "expected exit 1 for a rect outside the image, got $code"
+            exit 1
+          fi
+
+      - name: Degenerate scenes under sanitizers
+        run: |
+          set -eu
+          export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
+          for seed in 1 2 3 4 5 6 7 8; do
+            ./build-asan/pool-trainer demo --out "asan-artifacts/seed$seed" \
+              --seed "$seed" --top 2 >/dev/null
+            ./build-asan/pool-trainer analyze "asan-artifacts/seed$seed/table.png" \
+              --out "asan-artifacts/seed$seed/rt" --top 2 >/dev/null
+          done
+
+      - name: Shell harness parses
+        run: bash -n tests/live_test.sh

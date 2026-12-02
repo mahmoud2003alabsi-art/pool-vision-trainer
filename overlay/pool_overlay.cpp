@@ -7,7 +7,22 @@
 // Usage:
 //   pool-overlay.exe [--window "8 Ball Pool"] [--table 900x530]
 //                    [--rails 2] [--shots 1] [--fps 12]
-// Hotkeys: F9 = show/hide guides, F12 = quit.
+// Hotkeys. GetAsyncKeyState reports the key state for the WHOLE desktop, so
+// every key below is split in two groups: the four that are meant to work from
+// anywhere, and the ones that only fire while the game window is in the
+// foreground (GetForegroundWindow() == the tracked window). Without that guard
+// an 'x' typed into a browser saved the settings and quit the overlay, and the
+// arrow keys moved the manual rect from inside any other application.
+//   global:  Insert  hide/show the settings panel and the HUD (guides stay)
+//            X       save settings and quit
+//            F7/F8   ball radius -/+ (F7 below 3.5 px resets to 0 = auto)
+//            F10     save settings to pool-overlay.ini
+//   game in front:
+//            A       toggle the live aim preview
+//            R       toggle the manual table rect   arrows  nudge it
+//            1-5     number of shots drawn          [ / ]  felt tolerance V -/+
+//            D       dump every tunable to pool-overlay.log
+// There is no F9 and no F12: "show guides" is the AIM tab checkbox.
 //
 // This is a training / analysis aid. Using overlays during online matches
 // violates the game's terms of service and can lead to account bans.
@@ -23,15 +38,18 @@
 #include "pool/physics.hpp"
 #include "pool/advice.hpp"
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "menu_ui.hpp"
+#include "attach_policy.hpp"
 #include <cwctype>
 #include <exception>
 #include <string>
@@ -96,6 +114,14 @@ static int g_lockW = 0, g_lockH = 0, g_lockFail = 0;
 // page ABOUT the game) is the WRONG window: after several failures the
 // binding is released so the probe can pick the real game window.
 static int g_badFrames = 0;
+// Adaptive half-resolution detection: a 1080p window costs ~140 ms per
+// full-res detect (measured with `pool-trainer bench`), so the 12 fps analysis
+// loop can never keep up and the guides visibly lag. When the detect EMA says
+// full-res cannot sustain the loop, detection runs on a 2x2 box-downscaled
+// copy and the pixel results are scaled back; every consumer (guides, aim
+// preview, stick search) then keeps working in full-res coordinates.
+static bool g_halfDet = false;
+static double g_detEmaMs = 0.0;
 
 // Memory double buffer: the whole frame is composed off-screen and blitted
 // once per tick. Drawing straight onto the color-key layered window with
@@ -141,21 +167,40 @@ static void presentFrame(const RECT& rc) {
     ReleaseDC(g_ov, wdc);
 }
 
+static void LOGF(const char* fmt, ...);  // defined below (after capture)
+
+// A WIN32-subsystem executable has no console, so std::printf alone made
+// --help invisible: every line also goes to pool-overlay.log (g_logPath is set
+// before parseArgs() runs).
 void printUsage() {
-    std::printf(
-        "pool-overlay - live aim overlay for 8 Ball Pool (Google Play Games on PC)\n"
-        "usage: pool-overlay.exe [options]\n"
-        "  --window TITLE   game window title substring (default: \"8 Ball Pool\")\n"
-        "  --table WxH      logical table size (default 900x530, matches 8BP felt)\n"
-        "  --rails N        max cushion bounces for bank/kick shots (0-3, default 2)\n"
-        "  --shots N        draw the best N shots (1-5, default 1)\n"
-        "  --fps N          analysis frames per second (2-30, default 12)\n"
-        "hotkeys: F9 = show/hide guides, F10 = save settings, F12 = quit\n"
-        "         F7/F8 = ball size -/+ (0 = auto), [ / ] = felt tolerance\n"
-         "         A = aim preview, R = manual rect, arrows = move rect,\n"
-         "         1-5 = shots count, D = dump settings\n"
-         "settings load from pool-overlay.ini next to the exe;\n"
-         "pool-trainer tune <screenshot> --save generates it\n");
+    static const char* const kLines[] = {
+        "pool-overlay - live aim overlay for 8 Ball Pool (Google Play Games on PC)",
+        "usage: pool-overlay.exe [options]",
+        "  --window TITLE   game window title substring (default: \"8 Ball Pool\")",
+        "  --table WxH      logical table size (default 900x530, matches 8BP felt)",
+        "  --rails N        max cushion bounces for bank/kick shots (0-3, default 2)",
+        "  --shots N        draw the best N shots (1-5, default 1)",
+        "  --fps N          analysis frames per second (2-30, default 12)",
+        "  --ballr PX       force the ball radius in px (0 = auto)",
+        "  --tols / --tolv  felt match tolerance S / V",
+        "  --rect X0,Y0,X1,Y1  manual table rect in client fractions",
+        "  --no-strip / --no-aim / --no-trainer / --manual-rect",
+        "  --help           this text (also written to pool-overlay.log)",
+        "hotkeys (work anywhere): Insert = hide/show panel+HUD,",
+        "         X = save and quit, F7/F8 = ball size -/+ (0 = auto),",
+        "         F10 = save settings",
+        "hotkeys (only while the game window is in front, so typing in a",
+        "         browser cannot move your rect or quit the overlay):",
+        "         A = aim preview, R = manual rect, arrows = move rect,",
+        "         1-5 = shots count, [ / ] = felt tolerance, D = dump settings",
+        "         (there is no F9 and no F12 - guides are the AIM tab checkbox)",
+        "settings load from pool-overlay.ini next to the exe (command line wins);",
+        "pool-trainer tune <screenshot> --save generates it",
+    };
+    for (const char* line : kLines) {
+        if (stdout) std::printf("%s\n", line);
+        LOGF("%s", line);  // the log file is the reachable channel here
+    }
 }
 
 std::wstring lower(std::wstring s) {
@@ -163,8 +208,6 @@ std::wstring lower(std::wstring s) {
                    [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
     return s;
 }
-
-static void LOGF(const char* fmt, ...);  // defined below (after capture)
 
 static std::wstring iniPath() {
     wchar_t exe[MAX_PATH] = {};
@@ -175,58 +218,111 @@ static std::wstring iniPath() {
     return dir + L"\\pool-overlay.ini";
 }
 
+// UTF-8 <-> UTF-16 helpers for the settings file (both directions are
+// length-checked: the old code converted from a mid-buffer pointer to the next
+// NUL, which for `window` swallowed every remaining line of the file).
+std::string narrowW(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr,
+                                nullptr);
+    std::string s(n > 1 ? static_cast<size_t>(n) - 1 : 0, 0);
+    if (n > 1)
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr,
+                            nullptr);
+    return s;
+}
+
+std::wstring wideN(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(n > 1 ? static_cast<size_t>(n) - 1 : 0, 0);
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+
+// The overlay's Args <-> the platform-free settings model in menu_ui.hpp. All
+// parsing, serialization and range clamping lives there, so it is unit-tested
+// on Linux CI instead of only existing inside Win32 file I/O.
+mui::Settings settingsFromArgs(const Args& a, bool guides) {
+    mui::Settings s;
+    s.window = a.window.empty() ? std::string("auto") : narrowW(a.window);
+    s.tableW = a.tw;
+    s.tableH = a.th;
+    s.rails = a.rails;
+    s.shots = a.shots;
+    s.fps = a.fps;
+    s.guides = guides;
+    s.aimPreview = a.aimPreview;
+    s.trainer = a.trainer;
+    s.stripLines = a.stripLines;
+    s.ballR = a.ballR;
+    s.feltTolS = a.feltTolS;
+    s.feltTolV = a.feltTolV;
+    s.manualRect = a.manualRect;
+    s.rectX0 = a.rectX0;
+    s.rectY0 = a.rectY0;
+    s.rectX1 = a.rectX1;
+    s.rectY1 = a.rectY1;
+    return s;
+}
+
+void argsFromSettings(Args& a, bool& guides, const mui::Settings& s) {
+    a.window = mui::iniWindowIsAuto(s.window) ? std::wstring() : wideN(s.window);
+    a.tw = s.tableW;
+    a.th = s.tableH;
+    a.rails = s.rails;
+    a.shots = s.shots;
+    a.fps = s.fps;
+    guides = s.guides;
+    a.aimPreview = s.aimPreview;
+    a.trainer = s.trainer;
+    a.stripLines = s.stripLines;
+    a.ballR = s.ballR;
+    a.feltTolS = s.feltTolS;
+    a.feltTolV = s.feltTolV;
+    // a.manualRect is deliberately NOT restored across sessions: a rect marked
+    // on the previous screen would force itself onto the new one and misalign
+    // every guide. The rect values themselves are restored so F10 round-trips.
+    a.rectX0 = s.rectX0;
+    a.rectY0 = s.rectY0;
+    a.rectX1 = s.rectX1;
+    a.rectY1 = s.rectY1;
+}
+
 // "edit anything" persistence: key=value lines consumed at startup,
 // rewritten by F10 after live hotkey tuning.
 void applyIni(Args& a, const std::wstring& path) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
-    char buf[4096] = {};
-    DWORD got = 0;
-    ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
-    CloseHandle(f);
-    auto strVal = [&](const char* key) -> const char* {
-        const char* p = std::strstr(buf, key);
-        if (!p) return nullptr;
-        p += std::strlen(key);
-        return *p == '=' ? p + 1 : nullptr;
-    };
-    auto numVal = [&](const char* key) -> double {
-        const char* p = strVal(key);
-        return p ? std::atof(p) : 0.0;
-    };
-    if (const char* p = strVal("window")) {
-        if (strcmp(p, "auto") == 0) {
-            a.window.clear();  // auto-detect any pool game
-        } else {
-            int wl = MultiByteToWideChar(CP_UTF8, 0, p, -1, nullptr, 0);
-            if (wl > 1) {
-                std::wstring w(wl - 1, 0);
-                MultiByteToWideChar(CP_UTF8, 0, p, -1, w.data(), wl);
-                a.window = w;
-            }
-        }
+    // Read the whole file. The old fixed 4096-byte buffer silently dropped
+    // everything past it, and because `window` is the first key its value ran
+    // to the next NUL — i.e. the REST OF THE FILE — so any saved window title
+    // came back as multi-line garbage that matched no window.
+    std::string text;
+    // GetFileSize, not GetFileSizeEx: LARGE_INTEGER is a union, so a
+    // value-initialised one has LowPart as its ACTIVE member and reading
+    // QuadPart afterwards is type punning (undefined behaviour in C++, and what
+    // the static analysis flags here). The file is capped at 4 MiB, so the high
+    // DWORD only has to be zero.
+    DWORD hi = 0;
+    const DWORD lo = GetFileSize(f, &hi);
+    if (lo != INVALID_FILE_SIZE && hi == 0 && lo > 0 && lo < (4u << 20)) {
+        text.resize(lo);
+        DWORD got = 0;
+        if (!ReadFile(f, &text[0], lo, &got, nullptr))
+            text.clear();
+        else
+            text.resize(got);
     }
-    if (strVal("tableW")) a.tw = numVal("tableW");
-    if (strVal("tableH")) a.th = numVal("tableH");
-    if (strVal("rails")) a.rails = static_cast<int>(numVal("rails"));
-    if (strVal("shots")) a.shots = static_cast<int>(numVal("shots"));
-    if (strVal("fps")) a.fps = static_cast<int>(numVal("fps"));
-    if (strVal("guides")) g_visible = numVal("guides") != 0;
-    if (strVal("aimPreview")) a.aimPreview = numVal("aimPreview") != 0;
-    if (strVal("trainer")) a.trainer = numVal("trainer") != 0;
-    if (strVal("ballR")) a.ballR = numVal("ballR");
-    if (strVal("feltTolS")) a.feltTolS = numVal("feltTolS");
-    if (strVal("feltTolV")) a.feltTolV = numVal("feltTolV");
-    if (strVal("stripLines")) a.stripLines = numVal("stripLines") != 0;
-    // Manual rect is a live-tuning aid: never restore it ON across
-    // sessions — a rect marked on the previous screen would force itself
-    // onto the new one and misalign every guide.
-    (void)strVal("manualRect");
-    if (strVal("rectX0")) a.rectX0 = numVal("rectX0");
-    if (strVal("rectY0")) a.rectY0 = numVal("rectY0");
-    if (strVal("rectX1")) a.rectX1 = numVal("rectX1");
-    if (strVal("rectY1")) a.rectY1 = numVal("rectY1");
+    CloseHandle(f);
+    if (text.empty()) return;
+
+    // Seed from the current args so keys the file does not list keep them.
+    mui::Settings s = settingsFromArgs(a, g_visible);
+    mui::iniApply(s, text);
+    mui::iniClamp(s);
+    argsFromSettings(a, g_visible, s);
 }
 
 void saveIni() {
@@ -237,36 +333,26 @@ void saveIni() {
         LOGF("[!] cannot write ini");
         return;
     }
-    char buf[1024];
-    // Fixed window title or "auto" (= detect any pool game).
-    std::string winNarrow = g_args.window.empty() ? "auto" : "";
-    if (winNarrow.empty()) {
-        int wl = WideCharToMultiByte(CP_UTF8, 0, g_args.window.c_str(), -1,
-                                     nullptr, 0, nullptr, nullptr);
-        winNarrow.resize(wl > 1 ? wl - 1 : 0);
-        if (wl > 1)
-            WideCharToMultiByte(CP_UTF8, 0, g_args.window.c_str(), -1,
-                                winNarrow.data(), wl, nullptr, nullptr);
-    }
-    int n = std::snprintf(buf, sizeof(buf),
-        "window=%s\ntableW=%.0f\ntableH=%.0f\nrails=%d\nshots=%d\n"
-        "fps=%d\nguides=%d\naimPreview=%d\ntrainer=%d\nballR=%.1f\nfeltTolS=%.2f\n"
-        "feltTolV=%.2f\nstripLines=%d\nmanualRect=%d\n"
-        "rectX0=%.4f\nrectY0=%.4f\nrectX1=%.4f\nrectY1=%.4f\n",
-        winNarrow.c_str(), g_args.tw, g_args.th, g_args.rails, g_args.shots,
-        g_args.fps, g_visible ? 1 : 0, g_args.aimPreview ? 1 : 0,
-        g_args.trainer ? 1 : 0,
-        g_args.ballR, g_args.feltTolS, g_args.feltTolV,
-        g_args.stripLines ? 1 : 0, g_args.manualRect ? 1 : 0, g_args.rectX0,
-        g_args.rectY0, g_args.rectX1, g_args.rectY1);
+    // Built as a std::string, so a long window title cannot overflow anything:
+    // the old code formatted into char buf[1024] and then handed snprintf's
+    // WOULD-BE length to WriteFile, reading past the end of the buffer.
+    const std::string text = mui::iniWrite(settingsFromArgs(g_args, g_visible));
     DWORD wrote = 0;
-    WriteFile(f, buf, static_cast<DWORD>(n > 0 ? n : 0), &wrote, nullptr);
+    if (!WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &wrote,
+                   nullptr) ||
+        wrote != static_cast<DWORD>(text.size()))
+        LOGF("[!] incomplete ini write");
     CloseHandle(f);
     LOGF("[i] settings saved");
 }
 
 Args parseArgs() {
     Args a;
+    // Settings file FIRST: it provides the session defaults. The command line
+    // is then applied on top, so an explicit flag always wins over
+    // pool-overlay.ini. applyIni() used to run LAST, which silently discarded
+    // every flag the user typed.
+    applyIni(a, iniPath());
     int n = 0;
     LPWSTR* v = CommandLineToArgvW(GetCommandLineW(), &n);
     if (!v) return a;
@@ -294,7 +380,6 @@ Args parseArgs() {
         else if (s == L"--help" || s == L"-h") { printUsage(); ExitProcess(0); }
     }
     LocalFree(v);
-    applyIni(a, iniPath());
     a.rails = std::min(std::max(a.rails, 0), 3);
     a.shots = std::min(std::max(a.shots, 1), 5);
     a.fps = std::min(std::max(a.fps, 2), 30);
@@ -377,8 +462,16 @@ bool captureClient(HWND hwnd, pool::Image& out) {
         // detect it and fall back to a screen blit of the client rect.
         if (ok) {
             long sum = 0;
-            int samples = 0;
-            for (size_t i = 0; i < out.px.size(); i += 48) sum += out.px[i];
+            long samples = 0;
+            // Sample every 16th pixel, all three channels. The old loop kept a
+            // 48-byte stride (which lands on the SAME channel every time) and
+            // never incremented `samples`, so `samples > 0` was always false
+            // and this whole GPU fallback was dead code — a black capture was
+            // happily fed to the detector instead.
+            for (size_t i = 0; i + 2 < out.px.size(); i += 48) {
+                sum += out.px[i] + out.px[i + 1] + out.px[i + 2];
+                samples += 3;
+            }
             if (samples > 0 && sum / samples < 6) {
                 ShowWindow(g_ov, SW_HIDE);
                 POINT pt{};
@@ -406,10 +499,21 @@ bool captureClient(HWND hwnd, pool::Image& out) {
 static std::wstring g_logPath;
 
 static void LOGF(const char* fmt, ...) {
+    // Echo to stdout as well: a console build (or one run from a terminal)
+    // shows the diagnostics live, while pool-overlay.log stays the only channel
+    // in the normal windowed build. `stdout` can be NULL in a GUI-subsystem
+    // process, so it is checked rather than assumed.
+    va_list ap;
+    if (stdout) {
+        va_start(ap, fmt);
+        std::vfprintf(stdout, fmt, ap);
+        va_end(ap);
+        fputc('\n', stdout);
+        std::fflush(stdout);
+    }
     if (g_logPath.empty()) return;
     FILE* f = _wfopen(g_logPath.c_str(), L"ab");
     if (!f) return;
-    va_list ap;
     va_start(ap, fmt);
     std::vfprintf(f, fmt, ap);
     va_end(ap);
@@ -419,6 +523,59 @@ static void LOGF(const char* fmt, ...) {
 
 // ---- game discovery that works with ANY pool game ----
 // A fixed title (menu/ini) does a substring match; auto mode scores every
+// 2x2 box downscale. A box average (not point sampling) keeps thin aim lines
+// and ball edges visible at half resolution; point sampling aliases them away
+// and detection then loses the very features the gates look for.
+static pool::Image halfScale(const pool::Image& in) {
+    pool::Image out;
+    out.w = std::max(64, in.w / 2);
+    out.h = std::max(64, in.h / 2);
+    out.px.assign(static_cast<size_t>(out.w) * out.h * 3, 0);
+    for (int y = 0; y < out.h; ++y) {
+        for (int x = 0; x < out.w; ++x) {
+            const int sx = std::min(in.w - 1, x * 2);
+            const int sy = std::min(in.h - 1, y * 2);
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0, cnt = 0;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int px = sx + dx, py = sy + dy;
+                        if (px >= in.w || py >= in.h) continue;
+                        sum += in.px[(static_cast<size_t>(py) * in.w + px) * 3 + c];
+                        ++cnt;
+                    }
+                out.px[(static_cast<size_t>(y) * out.w + x) * 3 + c] =
+                    static_cast<unsigned char>(sum / cnt);
+            }
+        }
+    }
+    return out;
+}
+
+// Scale every PIXEL-space field of a detection result back to full-res so
+// downstream drawing/aim code never knows detection ran downscaled. Logical
+// coordinates are scale-free and stay untouched.
+static void scaleDetectPx(pool::DetectResult& d, double k) {
+    d.feltRect.x0 *= k;
+    d.feltRect.y0 *= k;
+    d.feltRect.x1 *= k;
+    d.feltRect.y1 *= k;
+    d.quadPx.tl.x *= k;
+    d.quadPx.tl.y *= k;
+    d.quadPx.tr.x *= k;
+    d.quadPx.tr.y *= k;
+    d.quadPx.br.x *= k;
+    d.quadPx.br.y *= k;
+    d.quadPx.bl.x *= k;
+    d.quadPx.bl.y *= k;
+    d.ballRPx *= k;
+    for (auto& b : d.balls) {
+        b.px.x *= k;
+        b.px.y *= k;
+        b.rPx *= k;
+    }
+}
+
 // visible window (pool/billiard/snooker keywords first) and capture-probes
 // candidates one at a time until a plausible table is found.
 static std::vector<std::wstring> g_scanTitles;
@@ -541,10 +698,13 @@ static HWND findGameWindowAuto() {
 // sync/apply run once per frame so slider edits act immediately.
 static mui::Metrics g_m;
 static mui::State g_menu;
+static att::Policy g_attach;  // "only work once the game is found" state
 static std::vector<mui::Tab> g_tabs;
-static float mBallR = 0, mTolS = 0.20f, mTolV = 0.30f, mRx0 = 0, mRy0 = 0,
-             mRx1 = 1, mRy1 = 1, mFps = 12, mRails = 2, mShots = 1, mTw = 900,
-             mTh = 530;
+// Float mirrors of every tunable, bound to the pure menu model. The two-way
+// copy against g_args lives in menu_ui.hpp (mui::syncTuning / mui::applyTuning)
+// so the ORDER of the copies is unit-tested on every platform — getting it
+// wrong is what made every slider in this panel inert.
+static mui::Tuning mT;
 static int mWinIdx = 0, mPreset = 0;
 static int mSaveClicks = 0, mRescanClicks = 0, mExitClicks = 0;
 static int g_lastWinIdx = 0, g_lastPreset = 0;
@@ -557,17 +717,35 @@ static const char* kPresets[] = {"8 Ball Pool (900x530)",
 static pool::TableSpec g_tbl;
 
 static void rebuildTable() {
-    g_tbl = pool::TableSpec::standard();
-    g_tbl.w = g_args.tw;
-    g_tbl.h = g_args.th;
-    g_tbl.pockets.clear();
-    auto addPk = [&](double x, double y) { g_tbl.pockets.push_back({{x, y}}); };
-    addPk(0, 0);
-    addPk(g_tbl.w / 2, 0);
-    addPk(g_tbl.w, 0);
-    addPk(0, g_tbl.h);
-    addPk(g_tbl.w / 2, g_tbl.h);
-    addPk(g_tbl.w, g_tbl.h);
+    // TableSpec::make re-lays the six pockets for the new field, so a resized
+    // table never keeps pockets at the 900x530 positions.
+    g_tbl = pool::TableSpec::make(g_args.tw, g_args.th);
+}
+
+// Fingerprint of everything a shot recipe depends on: the ball layout
+// (positions quantized to a quarter logical unit so detector jitter does not
+// invalidate it), the table size, the rail limit and the shot count. The whole
+// solver -> advice -> Monte-Carlo chain is deterministic, so an identical
+// fingerprint means an identical recipe and the cached one can be reused.
+uint64_t recipeKey(const pool::TableSpec& t,
+                   const std::vector<pool::Ball>& balls, int cueIdx, int rails,
+                   size_t shotCount) {
+    auto mix = [](uint64_t h, uint64_t v) {
+        return h ^ (v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+    };
+    uint64_t h = 1469598103934665603ull;
+    h = mix(h, static_cast<uint64_t>(balls.size()));
+    h = mix(h, static_cast<uint64_t>(cueIdx));
+    h = mix(h, static_cast<uint64_t>(rails));
+    h = mix(h, static_cast<uint64_t>(shotCount));
+    h = mix(h, static_cast<uint64_t>(std::llround(t.w * 4)));
+    h = mix(h, static_cast<uint64_t>(std::llround(t.h * 4)));
+    for (const auto& b : balls) {
+        h = mix(h, static_cast<uint64_t>(b.id));
+        h = mix(h, static_cast<uint64_t>(std::llround(b.pos.x * 4)));
+        h = mix(h, static_cast<uint64_t>(std::llround(b.pos.y * 4)));
+    }
+    return h;
 }
 
 static std::vector<std::string> g_winNames;
@@ -585,10 +763,10 @@ static void rebuildTabs() {
     aim.ctrls.push_back(
         {mui::CT_Check, "Trainer lines (all balls)", &g_args.trainer});
     aim.ctrls.push_back(
-        {mui::CT_Slider, "Rails", nullptr, &mRails, nullptr, 0.f, 3.f, nullptr,
+        {mui::CT_Slider, "Rails", nullptr, &mT.rails, nullptr, 0.f, 3.f, nullptr,
          0, "%.0f"});
     aim.ctrls.push_back(
-        {mui::CT_Slider, "Shots", nullptr, &mShots, nullptr, 1.f, 5.f, nullptr,
+        {mui::CT_Slider, "Shots", nullptr, &mT.shots, nullptr, 1.f, 5.f, nullptr,
          0, "%.0f"});
     g_tabs.push_back(aim);
 
@@ -596,10 +774,10 @@ static void rebuildTabs() {
     det.name = "DETECT";
     det.ctrls.push_back({mui::CT_Check, "Strip aim line", &g_args.stripLines});
     det.ctrls.push_back({mui::CT_Slider, "Ball radius (0 = auto)", nullptr,
-                         &mBallR, nullptr, 0.f, 30.f, nullptr, 0, "%.1f"});
-    det.ctrls.push_back({mui::CT_Slider, "Felt tolerance S", nullptr, &mTolS,
+                         &mT.ballR, nullptr, 0.f, 30.f, nullptr, 0, "%.1f"});
+    det.ctrls.push_back({mui::CT_Slider, "Felt tolerance S", nullptr, &mT.tolS,
                          nullptr, 0.05f, 0.6f});
-    det.ctrls.push_back({mui::CT_Slider, "Felt tolerance V", nullptr, &mTolV,
+    det.ctrls.push_back({mui::CT_Slider, "Felt tolerance V", nullptr, &mT.tolV,
                          nullptr, 0.05f, 0.6f});
     g_tabs.push_back(det);
 
@@ -609,20 +787,20 @@ static void rebuildTabs() {
                           0, 0, kPresets, 4});
     tab3.ctrls.push_back({mui::CT_Check, "Manual table rect", &g_args.manualRect});
     tab3.ctrls.push_back(
-        {mui::CT_Slider, "Rect X0", nullptr, &mRx0, nullptr, 0.f, 1.f, nullptr,
+        {mui::CT_Slider, "Rect X0", nullptr, &mT.rx0, nullptr, 0.f, 1.f, nullptr,
          0, "%.3f"});
     tab3.ctrls.push_back(
-        {mui::CT_Slider, "Rect Y0", nullptr, &mRy0, nullptr, 0.f, 1.f, nullptr,
+        {mui::CT_Slider, "Rect Y0", nullptr, &mT.ry0, nullptr, 0.f, 1.f, nullptr,
          0, "%.3f"});
     tab3.ctrls.push_back(
-        {mui::CT_Slider, "Rect X1", nullptr, &mRx1, nullptr, 0.f, 1.f, nullptr,
+        {mui::CT_Slider, "Rect X1", nullptr, &mT.rx1, nullptr, 0.f, 1.f, nullptr,
          0, "%.3f"});
     tab3.ctrls.push_back(
-        {mui::CT_Slider, "Rect Y1", nullptr, &mRy1, nullptr, 0.f, 1.f, nullptr,
+        {mui::CT_Slider, "Rect Y1", nullptr, &mT.ry1, nullptr, 0.f, 1.f, nullptr,
          0, "%.3f"});
-    tab3.ctrls.push_back({mui::CT_Slider, "Table width", nullptr, &mTw, nullptr,
+    tab3.ctrls.push_back({mui::CT_Slider, "Table width", nullptr, &mT.tableW, nullptr,
                           400.f, 2000.f, nullptr, 0, "%.0f"});
-    tab3.ctrls.push_back({mui::CT_Slider, "Table height", nullptr, &mTh,
+    tab3.ctrls.push_back({mui::CT_Slider, "Table height", nullptr, &mT.tableH,
                           nullptr, 200.f, 1200.f, nullptr, 0, "%.0f"});
     g_tabs.push_back(tab3);
 
@@ -639,7 +817,7 @@ static void rebuildTabs() {
     mui::Tab misc;
     misc.name = "MISC";
     misc.ctrls.push_back(
-        {mui::CT_Slider, "FPS", nullptr, &mFps, nullptr, 4.f, 30.f, nullptr, 0,
+        {mui::CT_Slider, "FPS", nullptr, &mT.fps, nullptr, 4.f, 30.f, nullptr, 0,
          "%.0f"});
     misc.ctrls.push_back({mui::CT_Button, "Save settings", nullptr, nullptr,
                           &mSaveClicks});
@@ -657,7 +835,6 @@ static void rebuildWindowCombo() {
     g_winTitles.clear();
     g_winOpts.clear();
     g_winNames.push_back("Auto-detect (any game)");
-    g_winOpts.push_back(g_winNames.back().c_str());
     for (const auto& t : g_scanTitles) {
         int wl = WideCharToMultiByte(CP_UTF8, 0, t.c_str(), -1, nullptr, 0,
                                      nullptr, nullptr);
@@ -668,8 +845,15 @@ static void rebuildWindowCombo() {
         if (n.size() > 46) n = n.substr(0, 46) + "...";
         g_winTitles.push_back(t);
         g_winNames.push_back(n);
-        g_winOpts.push_back(g_winNames.back().c_str());
     }
+    // The combo box holds `const char*` into g_winNames, so those pointers may
+    // only be taken once the vector is COMPLETE. Collecting them during the
+    // push_back loop (as before) dangled: growing the vector reallocates and
+    // MOVES the strings, and a short title keeps its characters inside the
+    // string object (SSO), so the earlier c_str() pointed into freed memory.
+    // Every window list with more than a couple of titles hit this.
+    g_winOpts.reserve(g_winNames.size());
+    for (const auto& n : g_winNames) g_winOpts.push_back(n.c_str());
     // reflect the current selection
     if (g_args.window.empty()) {
         mWinIdx = 0;
@@ -694,46 +878,51 @@ static void rebuildWindowCombo() {
     rebuildTabs();
 }
 
-static void syncMenuFromArgs() {
-    mBallR = static_cast<float>(g_args.ballR);
-    mTolS = static_cast<float>(g_args.feltTolS);
-    mTolV = static_cast<float>(g_args.feltTolV);
-    mRx0 = static_cast<float>(g_args.rectX0);
-    mRy0 = static_cast<float>(g_args.rectY0);
-    mRx1 = static_cast<float>(g_args.rectX1);
-    mRy1 = static_cast<float>(g_args.rectY1);
-    mFps = static_cast<float>(g_args.fps);
-    mRails = static_cast<float>(g_args.rails);
-    mShots = static_cast<float>(g_args.shots);
-    mTw = static_cast<float>(g_args.tw);
-    mTh = static_cast<float>(g_args.th);
+// g_args <-> the platform-free mirror model (menu_ui.hpp does the copying).
+static mui::TuningArgs tuningFromArgs() {
+    mui::TuningArgs t;
+    t.ballR = g_args.ballR;
+    t.feltTolS = g_args.feltTolS;
+    t.feltTolV = g_args.feltTolV;
+    t.rectX0 = g_args.rectX0;
+    t.rectY0 = g_args.rectY0;
+    t.rectX1 = g_args.rectX1;
+    t.rectY1 = g_args.rectY1;
+    t.fps = g_args.fps;
+    t.rails = g_args.rails;
+    t.shots = g_args.shots;
+    t.tw = g_args.tw;
+    t.th = g_args.th;
+    return t;
 }
 
+static void argsFromTuning(const mui::TuningArgs& t) {
+    g_args.ballR = t.ballR;
+    g_args.feltTolS = t.feltTolS;
+    g_args.feltTolV = t.feltTolV;
+    g_args.rectX0 = t.rectX0;
+    g_args.rectY0 = t.rectY0;
+    g_args.rectX1 = t.rectX1;
+    g_args.rectY1 = t.rectY1;
+    g_args.fps = t.fps;
+    g_args.rails = t.rails;
+    g_args.shots = t.shots;
+    g_args.tw = t.tw;
+    g_args.th = t.th;
+}
+
+static void syncMenuFromArgs() { mui::syncTuning(mT, tuningFromArgs()); }
+
 static void applyMenuToArgs() {
-    g_args.ballR = mBallR;
-    g_args.feltTolS = mTolS;
-    g_args.feltTolV = mTolV;
-    g_args.rectX0 = mRx0;
-    g_args.rectY0 = mRy0;
-    g_args.rectX1 = mRx1;
-    g_args.rectY1 = mRy1;
-    g_args.fps = static_cast<int>(mFps);
-    g_args.rails = static_cast<int>(mRails);
-    g_args.shots = static_cast<int>(mShots);
+    // The preset combo overrides the two table sliders whenever it changes.
     if (mPreset != g_lastPreset) {
         g_lastPreset = mPreset;
-        switch (mPreset) {
-            case 1: mTw = 1000; mTh = 500; break;
-            case 2: mTw = 800; mTh = 400; break;
-            case 3: mTw = 1000; mTh = 480; break;
-            default: mTw = 900; mTh = 530; break;
-        }
+        mui::presetSize(mPreset, mT.tableW, mT.tableH);
     }
-    if (g_args.tw != mTw || g_args.th != mTh) {
-        g_args.tw = mTw;
-        g_args.th = mTh;
-        rebuildTable();
-    }
+    mui::TuningArgs t = tuningFromArgs();
+    const bool tableChanged = mui::applyTuning(mT, t);
+    argsFromTuning(t);
+    if (tableChanged) rebuildTable();
     if (mWinIdx != g_lastWinIdx) {
         g_lastWinIdx = mWinIdx;
         if (mWinIdx <= 0 || mWinIdx > static_cast<int>(g_winTitles.size()))
@@ -777,8 +966,32 @@ static void textR(HDC dc, const mui::Rect& r, const wchar_t* t, COLORREF c,
     DrawTextW(dc, t, -1, &rc, flags);
 }
 
+// UTF-8 -> wide, always NUL-terminated and never past either buffer.
+//
+// The old one-liner passed the DESTINATION capacity to MultiByteToWideChar with
+// a null-terminated source: for any label longer than the buffer the call fails
+// and leaves `buf` completely untouched, and every caller here draws straight
+// out of a stack array (wlabel[160], wtmp[96], wname[64]) - uninitialized memory
+// on screen with no NUL for DrawTextW to stop at. A long window title in the
+// GAME combo or a long status line was enough to trigger it.
 static wchar_t* widen(const char* s, wchar_t* buf, int cap) {
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, buf, cap);
+    if (cap <= 0) return buf;
+    buf[0] = 0;
+    if (!s) return buf;
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (need <= 0) return buf;  // invalid UTF-8: stay empty rather than guess
+    if (need <= cap) {
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, buf, cap);
+        buf[need - 1] = 0;  // need counts the terminator
+        return buf;
+    }
+    // Too long for buf: convert the whole string, then keep the prefix that
+    // fits. (Asking MultiByteToWideChar for only cap-1 SOURCE bytes would read
+    // past the end of a short string literal instead.)
+    std::wstring w(static_cast<size_t>(need), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], need) <= 0) return buf;
+    for (int i = 0; i < cap - 1; ++i) buf[i] = w[static_cast<size_t>(i)];
+    buf[cap - 1] = 0;
     return buf;
 }
 
@@ -906,6 +1119,19 @@ void fillKey(HDC dc, const RECT& rc) {
     DeleteObject(bg);
 }
 
+// Fit the settings panel to the overlay's current client size (see
+// mui::fitPanel). Called once per frame, before the mouse hit-testing and the
+// drawing, so both work with the same rect.
+static void fitMenuToWindow() {
+    if (!g_ov || g_tabs.empty()) return;
+    RECT rc{};
+    if (!GetClientRect(g_ov, &rc)) return;
+    const size_t ti = static_cast<size_t>(g_menu.activeTab);
+    const mui::Tab* t = ti < g_tabs.size() ? &g_tabs[ti] : nullptr;
+    mui::fitPanel(g_m, g_menu, static_cast<float>(rc.right - rc.left),
+                  static_cast<float>(rc.bottom - rc.top), t);
+}
+
 void clearOverlay() {
     if (!g_ov) return;
     RECT rc;
@@ -965,6 +1191,29 @@ void drawGuides(const pool::DetectResult& det, const std::vector<pool::Shot>& sh
                    : f.w();
     };
     const int ballPx = std::max(3, static_cast<int>(tbl.ballR * scaleW() / tbl.w));
+
+    // Every guide pixel stays INSIDE the detected table: with a broken
+    // mapping (wrong quad, a forced rect off the felt, a garbage ini value)
+    // the trajectory polylines used to run past the game-window edge and
+    // across the desktop (real user capture, 8 Ball Pool). The clip is the
+    // felt rect - or the quad hull - plus two ball radii so cushion-edge ball
+    // circles survive; SaveDC/RestoreDC leave the caller's frame DC state
+    // exactly as beginFrame() set it up.
+    const int clipSave = SaveDC(dc);
+    {
+        double cx0 = f.x0, cy0 = f.y0, cx1 = f.x1, cy1 = f.y1;
+        if (det.hasQuad) {
+            cx0 = std::min(det.quadPx.tl.x, det.quadPx.bl.x);
+            cy0 = std::min(det.quadPx.tl.y, det.quadPx.tr.y);
+            cx1 = std::max(det.quadPx.tr.x, det.quadPx.br.x);
+            cy1 = std::max(det.quadPx.bl.y, det.quadPx.br.y);
+        }
+        const int cm = 2 * ballPx;
+        IntersectClipRect(dc, static_cast<int>(cx0) - cm,
+                          static_cast<int>(cy0) - cm,
+                          static_cast<int>(cx1) + cm,
+                          static_cast<int>(cy1) + cm);
+    }
 
     // Table border (detected felt outline, perspective-corrected).
     {
@@ -1098,6 +1347,8 @@ void drawGuides(const pool::DetectResult& det, const std::vector<pool::Shot>& sh
                 oldBr = SelectObject(dc, yb);
                 Ellipse(dc, p.x - 3, p.y - 3, p.x + 3, p.y + 3);
                 SelectObject(dc, oldBr);
+                DeleteObject(yb);  // per-shot brush: leaking it exhausts the
+                                   // ~10k GDI object budget in minutes
             }
             // Tangent arrow: where the cue ball departs after contact.
             if (s.typeName == "direct") {
@@ -1112,7 +1363,12 @@ void drawGuides(const pool::DetectResult& det, const std::vector<pool::Shot>& sh
             DeleteObject(ypen);
         }
     }
-    ReleaseDC(g_ov, dc);
+    RestoreDC(dc, clipSave);
+    // NOTE: `dc` is the caller's off-screen memory DC from beginFrame(); it is
+    // NOT released here. ReleaseDC() only applies to a DC obtained with
+    // GetDC()/GetWindowDC() on that window, so the old ReleaseDC(g_ov, dc)
+    // returned a handle it never owned and corrupted the window-DC count every
+    // frame (the classic "overlay goes black / GDI handles climb" failure).
 }
 
 std::wstring g_status;  // one-line HUD text, updated by the analysis loop
@@ -1150,6 +1406,26 @@ void drawSimPreview(const pool::DetectResult& det, const std::vector<pool::Ball>
             return POINT{static_cast<LONG>(f.x0 + l.x / tbl.w * f.w()),
                          static_cast<LONG>(f.y0 + l.y / tbl.h * f.h())};
         };
+        const int ballPx =
+            std::max(3, static_cast<int>(tbl.ballR * f.w() / tbl.w));
+        // Clip to the table like drawGuides(): the aim ray below is
+        // deliberately over-long (it must reach any cushion) and without a
+        // clip region it paints across the desktop past the game window.
+        const int clipSave = SaveDC(dc);
+        {
+            double cx0 = f.x0, cy0 = f.y0, cx1 = f.x1, cy1 = f.y1;
+            if (det.hasQuad) {
+                cx0 = std::min(det.quadPx.tl.x, det.quadPx.bl.x);
+                cy0 = std::min(det.quadPx.tl.y, det.quadPx.tr.y);
+                cx1 = std::max(det.quadPx.tr.x, det.quadPx.br.x);
+                cy1 = std::max(det.quadPx.bl.y, det.quadPx.br.y);
+            }
+            const int cm = 2 * ballPx;
+            IntersectClipRect(dc, static_cast<int>(cx0) - cm,
+                              static_cast<int>(cy0) - cm,
+                              static_cast<int>(cx1) + cm,
+                              static_cast<int>(cy1) + cm);
+        }
         // Extend the aim ray from the cue ball in pixel space.
         for (size_t i = 0; i < balls.size(); ++i) {
             if (balls[i].id != 0) continue;
@@ -1188,6 +1464,7 @@ void drawSimPreview(const pool::DetectResult& det, const std::vector<pool::Ball>
                 Ellipse(dc, p.x - 6, p.y - 6, p.x + 6, p.y + 6);
                 SelectObject(dc, ob);
                 SelectObject(dc, o2);
+                DeleteObject(ring);  // one per ball per frame: must be freed
             }
         }
         // Pocket flashes for potted balls.
@@ -1203,8 +1480,9 @@ void drawSimPreview(const pool::DetectResult& det, const std::vector<pool::Ball>
             SelectObject(dc, ob);
             DeleteObject(br);
         }
+        RestoreDC(dc, clipSave);
     }
-    ReleaseDC(g_ov, dc);
+    // `dc` belongs to the caller's frame (beginFrame), see drawGuides().
 }
 
 }  // namespace
@@ -1275,6 +1553,16 @@ int main() {
 
     int frame = 0;
     bool prevDown = false;
+    // Cached shot recipe plus the fingerprint it was computed for. The recipe
+    // is the most expensive thing in a frame (a preset sweep plus a 200-shot
+    // Monte-Carlo: ~30-70 ms here, and 3 s before the advisor stopped
+    // simulating hopeless layouts), so recomputing it on every tick left the
+    // message pump stalled long enough for GetAsyncKeyState's & 1 edge bit to
+    // be missed — hotkeys were silently dropped. While the player aims the
+    // layout is static, so the cache hits and the frame is nearly free.
+    uint64_t s_recipeKey = 0;
+    bool s_recipeDone = false, s_haveRecipe = false;
+    pool::ShotAdvice s_recipe;
     for (;;) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1289,6 +1577,16 @@ int main() {
             rebuildWindowCombo();
         }
         {
+            // Pull the previous frame's results into the menu mirrors BEFORE
+            // reading the mouse. The mirrors are what the sliders write to, so
+            // syncing them AFTER the input block (as before) overwrote every
+            // drag with the stale g_args value and applyMenuToArgs() then wrote
+            // that stale value back — which is why no slider in the panel ever
+            // moved anything. Hotkeys below still show up one frame later.
+            // Before the mouse is read: a panel that has been clamped into the
+            // window is the one the hit test and the drawing will use.
+            fitMenuToWindow();
+            syncMenuFromArgs();
             bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             POINT mp{};
             GetCursorPos(&mp);
@@ -1337,76 +1635,101 @@ int main() {
                 mui::release(g_menu);
             }
             prevDown = down;
-            syncMenuFromArgs();
-            applyMenuToArgs();
+            applyMenuToArgs();  // mirrors -> Args (the user's edits land here)
         }
         if (!g_running) break;
-        // Live tuning hotkeys ("edit anything").
+        // Live tuning hotkeys ("edit anything"). GetAsyncKeyState is GLOBAL, so
+        // these used to fire while the user typed in ANY other window: an "x" in
+        // a browser quit the overlay, arrows moved the manual rect, "d" dumped
+        // settings. The letter / digit / arrow / bracket keys are now honoured
+        // only while the bound game window is in the foreground (which is also
+        // the only time the panel is clickable — the overlay is NOACTIVATE, so
+        // hovering it does not steal the foreground). Insert, X, F7, F8 and F10
+        // stay global so the overlay can always be hidden, configured or quit.
+        const bool gameFront = g_game && GetForegroundWindow() == g_game;
         if (GetAsyncKeyState(VK_F10) & 1) saveIni();
         if (GetAsyncKeyState(VK_F7) & 1) {
             g_args.ballR = g_args.ballR > 3.5 ? g_args.ballR - 0.5 : 0;
             g_args.manualRect = false;
-            std::printf("[i] ballR=%.1f (0=auto)\n", g_args.ballR);
+            LOGF("[i] ballR=%.1f (0=auto)", g_args.ballR);
         }
         if (GetAsyncKeyState(VK_F8) & 1) {
             g_args.ballR += 0.5;
-            std::printf("[i] ballR=%.1f\n", g_args.ballR);
+            LOGF("[i] ballR=%.1f", g_args.ballR);
         }
-        if (GetAsyncKeyState(VK_OEM_4) & 1) {  // '['
-            g_args.feltTolV = std::max(0.05, g_args.feltTolV - 0.02);
-            std::printf("[i] feltTolV=%.2f\n", g_args.feltTolV);
-        }
-        if (GetAsyncKeyState(VK_OEM_6) & 1) {  // ']'
-            g_args.feltTolV = std::min(0.60, g_args.feltTolV + 0.02);
-            std::printf("[i] feltTolV=%.2f\n", g_args.feltTolV);
-        }
-        if (GetAsyncKeyState('A') & 1) {
-            g_args.aimPreview = !g_args.aimPreview;
-            std::printf("[i] aim preview %s\n", g_args.aimPreview ? "ON" : "OFF");
-        }
-        if (GetAsyncKeyState('R') & 1) {
-            g_args.manualRect = !g_args.manualRect;
-            std::printf("[i] manual rect %s\n", g_args.manualRect ? "ON" : "OFF");
-        }
-        if (GetAsyncKeyState(VK_LEFT) & 1) g_args.rectX0 += 0.005;
-        if (GetAsyncKeyState(VK_RIGHT) & 1) g_args.rectX0 -= 0.005;
-        if (GetAsyncKeyState(VK_UP) & 1) g_args.rectY0 += 0.005;
-        if (GetAsyncKeyState(VK_DOWN) & 1) g_args.rectY0 -= 0.005;
-        for (int n = '1'; n <= '5'; ++n)
-            if (GetAsyncKeyState(n) & 1) {
-                g_args.shots = n - '0';
-                std::printf("[i] shots=%d\n", g_args.shots);
+        if (gameFront) {
+            if (GetAsyncKeyState(VK_OEM_4) & 1) {  // '['
+                g_args.feltTolV = std::max(0.05, g_args.feltTolV - 0.02);
+                LOGF("[i] feltTolV=%.2f", g_args.feltTolV);
             }
-        if (GetAsyncKeyState('D') & 1) {
-            std::printf("[i] dump: ballR=%.1f tolS=%.2f tolV=%.2f strip=%d "
-                        "manual=%d rect=[%.3f,%.3f,%.3f,%.3f]\n",
-                        g_args.ballR, g_args.feltTolS, g_args.feltTolV,
-                        g_args.stripLines ? 1 : 0, g_args.manualRect ? 1 : 0,
-                        g_args.rectX0, g_args.rectY0, g_args.rectX1, g_args.rectY1);
+            if (GetAsyncKeyState(VK_OEM_6) & 1) {  // ']'
+                g_args.feltTolV = std::min(0.60, g_args.feltTolV + 0.02);
+                LOGF("[i] feltTolV=%.2f", g_args.feltTolV);
+            }
+            if (GetAsyncKeyState('A') & 1) {
+                g_args.aimPreview = !g_args.aimPreview;
+                LOGF("[i] aim preview %s", g_args.aimPreview ? "ON" : "OFF");
+            }
+            if (GetAsyncKeyState('R') & 1) {
+                g_args.manualRect = !g_args.manualRect;
+                LOGF("[i] manual rect %s", g_args.manualRect ? "ON" : "OFF");
+            }
+            if (GetAsyncKeyState(VK_LEFT) & 1) g_args.rectX0 += 0.005;
+            if (GetAsyncKeyState(VK_RIGHT) & 1) g_args.rectX0 -= 0.005;
+            if (GetAsyncKeyState(VK_UP) & 1) g_args.rectY0 += 0.005;
+            if (GetAsyncKeyState(VK_DOWN) & 1) g_args.rectY0 -= 0.005;
+            for (int n = '1'; n <= '5'; ++n)
+                if (GetAsyncKeyState(n) & 1) {
+                    g_args.shots = n - '0';
+                    LOGF("[i] shots=%d", g_args.shots);
+                }
+            if (GetAsyncKeyState('D') & 1) {
+                LOGF("[i] dump: ballR=%.1f tolS=%.2f tolV=%.2f strip=%d "
+                     "manual=%d rect=[%.3f,%.3f,%.3f,%.3f]",
+                     g_args.ballR, g_args.feltTolS, g_args.feltTolV,
+                     g_args.stripLines ? 1 : 0, g_args.manualRect ? 1 : 0,
+                     g_args.rectX0, g_args.rectY0, g_args.rectX1,
+                     g_args.rectY1);
+            }
         }
         if (GetAsyncKeyState(VK_INSERT) & 1) {
             g_menuHidden = !g_menuHidden;
-            std::printf("[i] UI %s (Insert)\n",
-                        g_menuHidden ? "hidden" : "shown");
+            LOGF("[i] UI %s (Insert)", g_menuHidden ? "hidden" : "shown");
         }
         if (GetAsyncKeyState('X') & 1) {
-            std::printf("[x] exit (X pressed)\n");
+            LOGF("[x] exit (X pressed)");
             saveIni();
             g_running = false;
         }
 
         if (!g_game || !IsWindow(g_game) || IsIconic(g_game)) {
             g_game = nullptr;
+            g_attach = att::Policy{};  // window died: forget the fail streak
             if (!g_args.window.empty()) {
                 g_game = findGameWindow(lower(g_args.window));
             } else if (frame % 2 == 0) {
                 g_game = findGameWindowAuto();  // one capture probe per tick
             }
+            if (g_game)  // the scan probe already said "pool table here"
+                g_attach.step(att::Signal{true, true, false});
+        }
+        // "Only work once the game is found": with no accepted window the
+        // layered overlay keeps its creation-origin position and its menu /
+        // HUD paint over whatever sits at (0,0) - a file explorer, say, which
+        // is exactly the bug report this rule came from. Hide it completely
+        // while scanning; the scan above keeps running every other tick.
+        static bool s_ovHidden = false;
+        if (!g_game && !s_ovHidden) {
+            ShowWindow(g_ov, SW_HIDE);
+            s_ovHidden = true;
+        } else if (g_game && s_ovHidden) {
+            ShowWindow(g_ov, SW_SHOWNOACTIVATE);
+            s_ovHidden = false;
         }
         // Compose the entire frame in memory, present once (no flicker).
         RECT orc{};
         HDC fdc = nullptr;
-        if (g_ov) {
+        if (g_ov && g_game) {
             GetClientRect(g_ov, &orc);
             fdc = beginFrame(orc);
         }
@@ -1438,6 +1761,7 @@ int main() {
                 // it — analysis hallucinated balls out of browser pixels
                 // and drew guides over GitHub. Pause while covered.
                 g_status = L"game window covered - click it to front";
+                g_attach.step(att::Signal{true, false, true});  // no evidence
                 if (!g_menu.open && !g_menuHidden) drawHud(fdc, orc);
             } else if (captureClient(game, cap)) {
                 try {
@@ -1445,21 +1769,43 @@ int main() {
                     dopt.feltTolS = g_args.feltTolS;
                     dopt.feltTolV = g_args.feltTolV;
                     dopt.stripLines = g_args.stripLines;
-                    if (g_args.ballR > 1) dopt.forceBallR = g_args.ballR;
+                    pool::Image work = cap;
+                    double ds = 1.0;
+                    if (g_halfDet) {
+                        work = halfScale(cap);
+                        ds = static_cast<double>(cap.w) /
+                             static_cast<double>(work.w);
+                    }
+                    if (g_args.ballR > 1) dopt.forceBallR = g_args.ballR / ds;
                     if (g_args.manualRect && g_args.rectX1 > g_args.rectX0 &&
                         g_args.rectY1 > g_args.rectY0) {
                         dopt.forceRect = pool::Rect{
-                            g_args.rectX0 * cap.w, g_args.rectY0 * cap.h,
-                            g_args.rectX1 * cap.w, g_args.rectY1 * cap.h};
+                            g_args.rectX0 * cap.w / ds, g_args.rectY0 * cap.h / ds,
+                            g_args.rectX1 * cap.w / ds, g_args.rectY1 * cap.h / ds};
                         g_lockValid = false;  // manual rect wins over the lock
                     } else if (g_lockValid) {
                         if (cap.w != g_lockW || cap.h != g_lockH) {
                             g_lockValid = false;  // window was resized
                         } else {
-                            dopt.forceRect = g_lockRect;  // boundary stays put
+                            dopt.forceRect = pool::Rect{
+                                g_lockRect.x0 / ds, g_lockRect.y0 / ds,
+                                g_lockRect.x1 / ds, g_lockRect.y1 / ds};
                         }
                     }
-                    pool::DetectResult det = pool::detectBalls(cap, dopt, g_tbl);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    pool::DetectResult det = pool::detectBalls(work, dopt, g_tbl);
+                    const double dms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() -
+                                           t0)
+                                           .count();
+                    g_detEmaMs = g_detEmaMs <= 0.0
+                                     ? dms
+                                     : 0.8 * g_detEmaMs + 0.2 * dms;
+                    if (!g_halfDet && g_detEmaMs > 45.0)
+                        g_halfDet = true;   // full-res cannot sustain the loop
+                    else if (g_halfDet && g_detEmaMs < 14.0)
+                        g_halfDet = false;  // headroom for full quality again
+                    if (ds != 1.0) scaleDetectPx(det, ds);
 
                     // Lock bookkeeping: adopt the first good felt, keep it,
                     // and only give up after 5 consecutive bad detections.
@@ -1478,6 +1824,16 @@ int main() {
                         double feltFrac =
                             (det.feltRect.w() * det.feltRect.h()) / capArea;
                         if (good && feltFrac < 0.30) good = false;
+                        // Feed the attach policy from the frame we already
+                        // paid for: ~3 s of "no table in sight" (game main
+                        // menu, full-screen ad) detaches, so the overlay
+                        // hides instead of parking stale guides.
+                        if (g_attach.step(att::Signal{true, good, false}) ==
+                            att::State::Scanning) {
+                            LOGF("[bind] no table for %d frames - detaching",
+                                 att::kFailStreak);
+                            g_game = nullptr;
+                        }
                         if (!good && ++g_badFrames >= 10) {
                             g_badFrames = 0;
                             if (g_game) {
@@ -1597,8 +1953,18 @@ int main() {
                                             det.quadPx, p, det.table.w,
                                             det.table.h);
                                     pool::Rect fr = det.feltRect;
-                                    fr.x0 += 2; fr.y0 += 2;
-                                    fr.x1 -= 2; fr.y1 -= 2;
+                                    // Same guard as the trainer: a felt rect a
+                                    // few pixels wide would be emptied by the
+                                    // shrink and divide by zero below.
+                                    if (fr.w() > 4 && fr.h() > 4) {
+                                        fr.x0 += 2; fr.y0 += 2;
+                                        fr.x1 -= 2; fr.y1 -= 2;
+                                    }
+                                    if (!(fr.w() > 0) || !(fr.h() > 0))
+                                        fr = pool::Rect{
+                                            0, 0,
+                                            static_cast<double>(cap.w),
+                                            static_cast<double>(cap.h)};
                                     return pool::Vec2{
                                         (p.x - fr.x0) / fr.w() * det.table.w,
                                         (p.y - fr.y0) / fr.h() * det.table.h};
@@ -1607,8 +1973,17 @@ int main() {
                             }
                             dirL = dirL.len() > 1e-12 ? dirL.norm()
                                                       : pool::Vec2{1, 0};
-                            double power = pool::minPotPower(det.table, balls,
-                                                             dirL, 0, 0);
+                            // The aim line came from the player (guideline or
+                            // cue stick), so the target has to be read off the
+                            // line: minPotPower() without a target returns the
+                            // lowest power that pots ANY ball, which quoted a
+                            // power for a ball the player is not shooting at.
+                            const int aimIdx = pool::firstBallOnRay(
+                                balls, balls[cueIdx].pos, dirL, cueIdx);
+                            const int aimTarget =
+                                aimIdx >= 0 ? balls[aimIdx].id : -1;
+                            double power = pool::minPotPower(
+                                det.table, balls, dirL, 0, 0, aimTarget);
                             if (power < 0) power = 1.0;
                             pool::SimResult sim = pool::simulate(
                                 det.table, balls,
@@ -1622,7 +1997,7 @@ int main() {
                                 LOGF("[aim] deg=%.0f power=%.2f potted=%d "
                                      "scratch=%d",
                                      std::atan2(dirL.y, dirL.x) * 180.0 /
-                                         3.14159265358979323846,
+                                         pool::kPi,
                                      power, static_cast<int>(sim.potted.size()),
                                      sim.cueScratch ? 1 : 0);
                         }
@@ -1636,12 +2011,27 @@ int main() {
                         shots = solver.allShots();
                         // Hacker recipe: the best EXECUTABLE shot — power,
                         // cue contact point, predicted outcome and the
-                        // Monte-Carlo success probability.
+                        // Monte-Carlo success probability. Recomputed only when
+                        // the layout/table/settings fingerprint changes.
                         if (!shots.empty()) {
-                            auto adv = pool::adviseShots(
-                                det.table, balls, shots, cueIdx, 1);
-                            if (!adv.empty()) {
-                                recipe = adv[0];
+                            const uint64_t key =
+                                recipeKey(det.table, balls, cueIdx,
+                                          g_args.rails, shots.size());
+                            if (key != s_recipeKey || !s_recipeDone) {
+                                s_recipeKey = key;
+                                s_recipeDone = true;
+                                auto adv = pool::adviseShots(
+                                    det.table, balls, shots, cueIdx, 1);
+                                s_haveRecipe = !adv.empty();
+                                s_recipe = s_haveRecipe ? adv[0]
+                                                        : pool::ShotAdvice();
+                                if (frame % 24 == 0)
+                                    LOGF("[recipe] %s (key %llx)",
+                                         s_haveRecipe ? "recomputed" : "none",
+                                         static_cast<unsigned long long>(key));
+                            }
+                            if (s_haveRecipe) {
+                                recipe = s_recipe;
                                 haveRecipe = true;
                             }
                         }
@@ -1752,21 +2142,30 @@ int main() {
                                             ? powSlider * 100.0
                                             : (stick.found ? stick.power * 100.0
                                                            : -1.0);
-                        wchar_t powTxt[16];
+                        // Every buffer here is explicitly NUL-terminated and
+                        // the HUD line is assembled as a std::wstring.
+                        // _snwprintf does NOT terminate when it truncates, and
+                        // the old `wcsncat(buf, rbuf, 260 - wcslen(buf) - 1)`
+                        // then measured past the end of buf and underflowed the
+                        // count into an effectively UNBOUNDED copy (a long
+                        // RECIPE tail after a full first line was enough).
+                        wchar_t powTxt[16] = {};
                         if (powPct >= 0)
-                            _snwprintf(powTxt, 16, L"pow=%.0f%%%s", powPct,
+                            _snwprintf(powTxt, 15, L"pow=%.0f%%%s", powPct,
                                        stick.found ? L" S" : L"");
                         else
-                            _snwprintf(powTxt, 16, L"pow=--");
-                        wchar_t aimTxt[16];
+                            _snwprintf(powTxt, 15, L"pow=--");
+                        powTxt[15] = 0;
+                        wchar_t aimTxt[16] = {};
                         if (stick.found)
-                            _snwprintf(aimTxt, 16, L"aim=%.0f\x00B0",
+                            _snwprintf(aimTxt, 15, L"aim=%.0f\x00B0",
                                        std::atan2(stick.dir.y, stick.dir.x) *
-                                               180.0 / 3.14159265358979323846);
+                                               180.0 / pool::kPi);
                         else
-                            _snwprintf(aimTxt, 16, L"aim=--");
-                        wchar_t buf[260];
-                        _snwprintf(buf, 260,
+                            _snwprintf(aimTxt, 15, L"aim=--");
+                        aimTxt[15] = 0;
+                        wchar_t buf[260] = {};
+                        _snwprintf(buf, 259,
                                    L"balls=%d shots=%d sim=%s pot=%d%s "
                                    L"| %s %s | R=%.1f tolV=%.2f%s",
                                    static_cast<int>(balls.size()),
@@ -1778,19 +2177,21 @@ int main() {
                                    g_args.ballR > 1 ? g_args.ballR : det.ballRPx,
                                    g_args.feltTolV,
                                    g_args.manualRect ? L" [MAN]" : L"");
+                        buf[259] = 0;
+                        std::wstring status(buf);
                         if (haveRecipe && recipe.objId >= 0) {
-                            wchar_t rbuf[110];
-                            _snwprintf(rbuf, 110,
+                            wchar_t rbuf[110] = {};
+                            _snwprintf(rbuf, 109,
                                        L" | RECIPE b=%d pwr=%.0f%%%hs "
                                        L"PS=%.0f%%%s",
                                        recipe.objId, recipe.power * 100.0,
                                        recipe.spinLabel.c_str(),
                                        recipe.pSuccess * 100.0,
                                        recipe.scratch ? L" SCRATCH!" : L"");
-                            wcsncat(buf, rbuf,
-                                    260 - wcslen(buf) - 1);
+                            rbuf[109] = 0;
+                            status += rbuf;  // grows: the recipe is never cut
                         }
-                        g_status = buf;
+                        g_status = status;
                     }
                     if (!g_menu.open && !g_menuHidden) drawHud(fdc, orc);
                     analyzed = true;
@@ -1820,8 +2221,9 @@ int main() {
                 }
             }
         } else {
+            // No game: stay silent. Drawing here is what painted the menu
+            // over an unrelated window before the hide-on-scan existed.
             g_status = L"waiting for the game window...";
-            if (!g_menu.open && !g_menuHidden) drawHud(fdc, orc);
             if (frame % 60 == 0) {
                 char wbuf[512] = {};
                 WideCharToMultiByte(

@@ -5,6 +5,17 @@
 #include <numeric>
 
 namespace pool {
+namespace {
+
+bool idxOk(int i, size_t n) { return i >= 0 && i < static_cast<int>(n); }
+
+bool railsOk(const std::vector<int>& rails) {
+    for (int r : rails)
+        if (r < 0 || r > 3) return false;
+    return true;
+}
+
+}  // namespace
 
 Solver::Solver(const TableSpec& table, const std::vector<Ball>& balls, int cueIdx,
                const SolverOptions& opt)
@@ -58,10 +69,20 @@ bool Solver::unfoldPath(const Vec2& from, const std::vector<Vec2>& imgs,
 
 bool Solver::pathClear(const Vec2& a, const Vec2& b, int ignoreA,
                        int ignoreB) const {
-    double clearance = 2.0 * t_.ballR * opt_.clearance;
+    // Contact happens at the SUM of the two radii. The old code used the table's
+    // ball radius for both, so any ball carrying its own radius (a per-detection
+    // estimate, or a game that renders the cue ball larger) was tested with the
+    // wrong clearance - and a path that really was blocked read as clear.
+    const bool moverOk =
+        ignoreA >= 0 && ignoreA < static_cast<int>(balls_.size());
+    const double moverR = moverOk && balls_[ignoreA].r > 0 ? balls_[ignoreA].r
+                                                           : t_.ballR;
     for (int i = 0; i < static_cast<int>(balls_.size()); ++i) {
         if (i == ignoreA || i == ignoreB || i == cueIdx_) continue;
-        if (segHitsCircle(a, b, balls_[i].pos, clearance)) return false;
+        const double r = balls_[i].r > 0 ? balls_[i].r : t_.ballR;
+        if (segHitsCircle(a, b, balls_[i].pos,
+                          opt_.clearance * (moverR + r)))
+            return false;
     }
     return true;
 }
@@ -94,6 +115,13 @@ Shot Solver::solveDirect(int objIdx, int pocketIdx) const {
     s.objectIdx = objIdx;
     s.pocketIdx = pocketIdx;
     if (cueIdx_ < 0) { s.feasible = false; s.note = "no cue ball"; return s; }
+    // Public entry points: indices come from detectors and callers, so they
+    // are validated before anything is subscripted (an out-of-range objIdx
+    // used to read off the end of the ball list).
+    if (!idxOk(cueIdx_, balls_.size())) { s.feasible = false; s.note = "bad cue index"; return s; }
+    if (!idxOk(objIdx, balls_.size())) { s.feasible = false; s.note = "bad object index"; return s; }
+    if (objIdx == cueIdx_) { s.feasible = false; s.note = "object is the cue ball"; return s; }
+    if (!idxOk(pocketIdx, t_.pockets.size())) { s.feasible = false; s.note = "bad pocket index"; return s; }
 
     const Vec2 C = balls_[cueIdx_].pos;
     const Vec2 T = balls_[objIdx].pos;
@@ -135,6 +163,11 @@ Shot Solver::solveBank(int objIdx, int pocketIdx,
     s.objectIdx = objIdx;
     s.pocketIdx = pocketIdx;
     if (cueIdx_ < 0) { s.feasible = false; s.note = "no cue ball"; return s; }
+    if (!idxOk(cueIdx_, balls_.size())) { s.feasible = false; s.note = "bad cue index"; return s; }
+    if (!idxOk(objIdx, balls_.size())) { s.feasible = false; s.note = "bad object index"; return s; }
+    if (objIdx == cueIdx_) { s.feasible = false; s.note = "object is the cue ball"; return s; }
+    if (!idxOk(pocketIdx, t_.pockets.size())) { s.feasible = false; s.note = "bad pocket index"; return s; }
+    if (!railsOk(rails)) { s.feasible = false; s.note = "bad rail index"; return s; }
 
     const Vec2 C = balls_[cueIdx_].pos;
     const Vec2 T = balls_[objIdx].pos;
@@ -193,6 +226,13 @@ Shot Solver::solveKick(int objIdx, const std::vector<int>& rails) const {
     s.objectIdx = objIdx;
     s.pocketIdx = -1;
     if (cueIdx_ < 0) { s.feasible = false; s.note = "no cue ball"; return s; }
+    if (!idxOk(cueIdx_, balls_.size())) { s.feasible = false; s.note = "bad cue index"; return s; }
+    if (!idxOk(objIdx, balls_.size())) { s.feasible = false; s.note = "bad object index"; return s; }
+    if (objIdx == cueIdx_) { s.feasible = false; s.note = "object is the cue ball"; return s; }
+    if (!railsOk(rails)) { s.feasible = false; s.note = "bad rail index"; return s; }
+    // A kick with no rail is not a kick: unfoldPath() would return no bounce
+    // points and hits.back() below dereferenced an empty vector (SEGV).
+    if (rails.empty()) { s.feasible = false; s.note = "kick needs a rail"; return s; }
 
     const Vec2 C = balls_[cueIdx_].pos;
     const Vec2 T = balls_[objIdx].pos;
@@ -202,6 +242,7 @@ Shot Solver::solveKick(int objIdx, const std::vector<int>& rails) const {
     std::vector<Vec2> hits;
     std::string err;
     if (!unfoldPath(C, imgs, rails, hits, err)) { s.feasible = false; s.note = err; return s; }
+    if (hits.empty()) { s.feasible = false; s.note = "no bounce point"; return s; }
 
     // The cue center stops at the contact point (ghost ball), 2R short of
     // the object center along the final approach direction — same convention
@@ -272,6 +313,40 @@ std::vector<Shot> Solver::allShots() const {
         return a.confidence > b.confidence;
     });
     return out;
+}
+
+int firstBallOnRay(const std::vector<Ball>& balls, const Vec2& origin,
+                   const Vec2& dir, int skipIdx) {
+    if (balls.empty()) return -1;
+    Vec2 d = dir.norm();
+    // norm() maps a degenerate vector to (0,0); the negated comparison also
+    // catches NaN, so neither a zero nor a poisoned direction can divide by 0.
+    if (!(d.len2() > 0.5)) d = Vec2{1, 0};
+    const bool skipOk = skipIdx >= 0 && skipIdx < static_cast<int>(balls.size());
+    const double moverR = skipOk ? std::max(0.0, balls[skipIdx].r) : 0.0;
+    int best = -1;
+    double bestHit = 0;
+    for (int i = 0; i < static_cast<int>(balls.size()); ++i) {
+        if (i == skipIdx) continue;
+        const double r = std::max(0.0, balls[i].r) + moverR;
+        if (r <= 0) continue;
+        Vec2 rel = balls[i].pos - origin;
+        double t = rel.dot(d);            // along the ray
+        double perp = std::fabs(rel.cross(d));  // distance from the ray
+        if (perp > r) continue;           // passes wide of it
+        // A ball behind the origin counts only when the origin already sits
+        // inside it (frozen balls); otherwise the ray travels away from it.
+        if (t < 0 && rel.len2() > r * r) continue;
+        // Entry point along the ray, clamped to 0 for a ball already overlapping
+        // the origin: that contact is happening now, so it is the nearest one.
+        double hit = t - std::sqrt(std::max(0.0, r * r - perp * perp));
+        if (hit < 0) hit = 0;
+        if (best < 0 || hit < bestHit) {
+            best = i;
+            bestHit = hit;
+        }
+    }
+    return best;
 }
 
 }  // namespace pool

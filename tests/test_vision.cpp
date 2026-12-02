@@ -4,10 +4,13 @@
 // regression so the rectangle path stays intact.
 #include "pool/vision.hpp"
 #include "pool/solver.hpp"
+#include "pool/synth.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 static int gFail = 0;
@@ -510,6 +513,293 @@ int main() {
         for (const auto& d : det.balls)
             if (std::hypot(d.px.x - bx, d.px.y - by) < 20.0) ++near;
         CHECK(near == 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Hostile inputs. detectBalls() is the entry point for CLI flags
+    // (--rect / --felt / --ball-r), pool-overlay.ini values and live overlay
+    // hotkeys, so every number it receives can be out of range. An unclamped
+    // forceRect used to walk off the end of img.px (SEGV under ASan); these
+    // cases must throw std::runtime_error or degrade to the auto path.
+    // ------------------------------------------------------------------
+    {
+        const int W = 800, H = 600;
+        auto feltScene = [&]() {
+            std::vector<uint8_t> px(static_cast<size_t>(W) * H * 3, 0);
+            for (int y = 100; y < 500; ++y)
+                for (int x = 100; x < 700; ++x) put(px, W, x, y, 45, 150, 90);
+            disc(px, W, 400, 300, 13, 250, 250, 250);      // cue
+            disc(px, W, 520, 220, 13, 235, 200, 40);       // yellow solid
+            return makeImage(W, H, px);
+        };
+
+        // A helper: detectBalls either returns or throws std::runtime_error.
+        // Anything else (a crash, a different exception type) fails the test.
+        auto safeDetect = [&](const Image& img, const DetectOptions& opt) {
+            try {
+                detectBalls(img, opt);
+                return std::string("ok");
+            } catch (const std::runtime_error&) {
+                return std::string("runtime_error");
+            }
+        };
+
+        // 1. forceRect entirely outside the image: a clean error, not a SEGV.
+        {
+            Image img = feltScene();
+            DetectOptions o;
+            o.forceRect = {2000, 2000, 3000, 3000};
+            CHECK(safeDetect(img, o) == "runtime_error");
+            o.forceRect = {-3000, -3000, -2000, -2000};
+            CHECK(safeDetect(img, o) == "runtime_error");
+            // Fully outside on one axis only.
+            o.forceRect = {-5000, 100, -4000, 500};
+            CHECK(safeDetect(img, o) == "runtime_error");
+        }
+
+        // 2. forceRect partly outside: clamped into the image. Whatever comes
+        //    back, the reported felt must lie inside the image bounds.
+        for (const Rect r : {Rect{-500, -500, 300, 300}, Rect{600, 400, 5000, 5000},
+                             Rect{-100, 200, 900, 400}, Rect{0, 0, 800, 600}}) {
+            Image img = feltScene();
+            DetectOptions o;
+            o.forceRect = r;
+            try {
+                DetectResult det = detectBalls(img, o);
+                CHECK(det.feltRect.x0 >= 0 && det.feltRect.y0 >= 0);
+                CHECK(det.feltRect.x1 <= W && det.feltRect.y1 <= H);
+                CHECK(std::isfinite(det.ballRPx));
+                CHECK(det.ballRPx >= 0.0);
+                for (const auto& b : det.balls) {
+                    CHECK(b.px.x >= -1 && b.px.x <= W + 1);
+                    CHECK(b.px.y >= -1 && b.px.y <= H + 1);
+                    CHECK(std::isfinite(b.logical.x) &&
+                          std::isfinite(b.logical.y));
+                }
+            } catch (const std::runtime_error&) {
+                // Acceptable: the clamped overlap can be too small to detect.
+            }
+        }
+
+        // 3. Degenerate forceRect values fall back to auto-detection instead
+        //    of producing an empty or inverted field.
+        for (const Rect r : {Rect{0, 0, 0, 0}, Rect{100, 100, 105, 105},
+                             Rect{500, 500, 100, 100}, Rect{NAN, NAN, NAN, NAN}}) {
+            Image img = feltScene();
+            DetectOptions o;
+            o.forceRect = r;
+            CHECK(safeDetect(img, o) == "ok");  // auto path still finds balls
+            DetectResult det = detectBalls(img, o);
+            CHECK(!det.balls.empty());
+        }
+
+        // 4. forceBallR: a typo or a garbage ini value must not turn every
+        //    probe disc into an astronomical region (which silently emptied
+        //    the detection) nor divide by zero.
+        for (double fr : {1e9, 1e18, -5.0, 0.5, 1.0, 2.0, std::nan("")}) {
+            Image img = feltScene();
+            DetectOptions o;
+            o.forceBallR = fr;
+            std::string st = safeDetect(img, o);
+            CHECK(st == "ok" || st == "runtime_error");
+            if (st == "ok") {
+                DetectResult det = detectBalls(img, o);
+                CHECK(std::isfinite(det.ballRPx));
+                CHECK(det.ballRPx <= 0.45 * std::min(W, H) + 1.0);
+            }
+        }
+        // A sane forced radius is honoured and recovers both balls.
+        {
+            Image img = feltScene();
+            DetectOptions o;
+            o.forceBallR = 13.0;
+            DetectResult det = detectBalls(img, o);
+            CHECK(std::fabs(det.ballRPx - 13.0) < 3.0);
+            CHECK(det.balls.size() >= 2);
+        }
+
+        // 5. Degenerate images: no crash, no infinite loop, either an error
+        //    or an empty result.
+        {
+            std::vector<uint8_t> onePx(3, 128);
+            Image one = makeImage(1, 1, onePx);
+            CHECK(safeDetect(one, {}) != "");
+            std::vector<uint8_t> thinPx(12, 90);
+            Image thin = makeImage(4, 1, thinPx);
+            CHECK(safeDetect(thin, {}) != "");
+            Image empty;  // w = h = 0, no pixels
+            CHECK(safeDetect(empty, {}) == "runtime_error");
+            // Dimensions that disagree with the buffer: a short buffer used to
+            // be read past its end.
+            Image lying;
+            lying.w = 800; lying.h = 600;
+            lying.px.assign(96, 0);
+            CHECK(safeDetect(lying, {}) == "runtime_error");
+
+            for (int fill : {0, 255}) {
+                std::vector<uint8_t> px(static_cast<size_t>(W) * H * 3,
+                                        static_cast<uint8_t>(fill));
+                Image flat = makeImage(W, H, px);
+                CHECK(safeDetect(flat, {}) != "");
+            }
+            // Solid felt, no balls at all.
+            {
+                std::vector<uint8_t> px(static_cast<size_t>(W) * H * 3, 0);
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x) put(px, W, x, y, 45, 150, 90);
+                Image flat = makeImage(W, H, px);
+                CHECK(safeDetect(flat, {}) != "");
+            }
+            // Per-pixel noise (a corrupted capture).
+            {
+                std::vector<uint8_t> px(static_cast<size_t>(W) * H * 3);
+                unsigned st = 12345;
+                for (size_t i = 0; i < px.size(); ++i) {
+                    st = st * 1103515245u + 12345u;
+                    px[i] = static_cast<uint8_t>(st >> 16);
+                }
+                Image noise = makeImage(W, H, px);
+                CHECK(safeDetect(noise, {}) != "");
+            }
+        }
+
+        // 6. Hostile threshold options: inverted or zeroed windows must not
+        //    hang or read out of bounds.
+        {
+            Image img = feltScene();
+            DetectOptions o;
+            o.feltHueMin = 300; o.feltHueMax = -10;   // empty window
+            o.feltSatMin = 5.0; o.feltValMin = 5.0;
+            o.areaMin = 1e9;
+            CHECK(safeDetect(img, o) != "");
+            DetectOptions o2;
+            o2.areaMin = -1;
+            o2.areaLoFactor = 99; o2.areaHiFactor = 0;
+            o2.forceBallR = 1e6;
+            o2.forceRect = {-1e9, -1e9, 1e9, 1e9};
+            CHECK(safeDetect(img, o2) != "");
+        }
+    }
+
+    // Pocket-hole fragments must never classify as a black 8: with a shifted
+    // felt rect (partial occlusion moves the fit, hence the pocket anchors)
+    // the six dark holes used to leak into the detection list. A black disc
+    // whose centre sits on the felt edge line is a hole, not a ball.
+    {
+        SynthScene sc = randomScene(4);
+        Image img = renderSynth(sc, 4);
+        const int hx = static_cast<int>(img.w * 0.55);
+        const int hy = 22;  // centre just inside the top felt edge line
+        for (int y = hy - 12; y <= hy + 12; ++y)
+            for (int x = hx - 12; x <= hx + 12; ++x) {
+                if ((x - hx) * (x - hx) + (y - hy) * (y - hy) <= 144 &&
+                    x > 0 && y > 0 && x < img.w && y < img.h)
+                    img.set(x, y, 14, 14, 17);
+            }
+        const DetectResult det = detectBalls(img);
+        int eights = 0, phantom = 0;
+        for (const auto& d : det.balls) {
+            if (d.number != 8) continue;
+            ++eights;
+            if (std::hypot(d.px.x - hx, d.px.y - hy) < 20) ++phantom;
+        }
+        CHECK(phantom == 0);
+        CHECK(eights == 1);  // only the scene's real 8-ball survives
+    }
+
+    // Portrait tables: phone-layout pool games rotate the table a quarter
+    // turn. A CCW-rotated render must analyse exactly like the landscape
+    // original - same numbers, same logical spots, pixels mapped back.
+    {
+        SynthScene sc = randomScene(4);
+        const Image flat = renderSynth(sc, 4);
+        Image port;
+        port.w = flat.h;
+        port.h = flat.w;
+        port.px.assign(static_cast<size_t>(port.w) * port.h * 3, 0);
+        for (int y = 0; y < flat.h; ++y)
+            for (int x = 0; x < flat.w; ++x)
+                for (int c = 0; c < 3; ++c)
+                    port.px[(static_cast<size_t>(flat.w - 1 - x) * port.w +
+                             static_cast<size_t>(y)) * 3 + c] =
+                        flat.px[(static_cast<size_t>(y) * flat.w + x) * 3 + c];
+        const DetectResult fd = detectBalls(flat);
+        const DetectResult pd = detectBalls(port);
+        CHECK(pd.feltRect.h() > pd.feltRect.w());   // px space stays portrait
+        CHECK(fd.feltRect.w() > fd.feltRect.h());
+        if (pd.balls.size() != fd.balls.size()) {
+            std::printf("FAIL portrait: %d balls vs %d landscape\n",
+                        (int)pd.balls.size(), (int)fd.balls.size());
+            ++gFail;
+        }
+        for (const auto& d : fd.balls) {
+            const Vec2 want{d.px.y, flat.w - 1.0 - d.px.x};
+            bool ok = false;
+            for (const auto& q : pd.balls)
+                if (q.number == d.number && q.px.dist(want) < 3.0 &&
+                    q.logical.dist(d.logical) < 3.0)
+                    ok = true;
+            if (!ok) {
+                std::printf("FAIL portrait: ball %d lost in the quarter "
+                            "turn\n", d.number);
+                ++gFail;
+            }
+        }
+        std::printf("portrait round trip: %d balls match the landscape "
+                    "analysis\n", (int)pd.balls.size());
+    }
+
+    // Same-hue page background + anti-alias bridges: a real portrait game
+    // painted its surround in the felt's hue family and the 1-2 px felt/
+    // rail/background anti-aliasing pixels bridged felt and background into
+    // one component spanning the whole window (30 detected "balls", most of
+    // them ads). Erosion must cut the bridges and the interior tier must
+    // pick the table, not the border-touching background.
+    {
+        SynthScene sc = randomScene(4);
+        Image img = renderSynth(sc, 4);
+        for (int y = 0; y < img.h; ++y)
+            for (int x = 0; x < img.w; ++x) {
+                if (x < 8 || y < 8 || x >= img.w - 8 || y >= img.h - 8)
+                    img.set(x, y, 6, 60, 40);  // same-hue page background
+            }
+        for (int y = 0; y < img.h / 2; ++y)  // 10 px halo bridge: anti-
+            for (int x = img.w / 2 - 5; x < img.w / 2 + 5; ++x)  // alias +
+                img.set(x, y, 20, 95, 75);  // glow halo, 14 px post-dilation
+        const DetectResult det = detectBalls(img);
+        if (det.feltRect.x0 <= 4 || det.feltRect.y0 <= 4 ||
+            det.feltRect.x1 >= img.w - 5 || det.feltRect.y1 >= img.h - 5) {
+            std::printf("FAIL same-hue bg: felt rect (%.0f,%.0f)-(%.0f,%.0f) "
+                        "escaped to the page\n", det.feltRect.x0,
+                        det.feltRect.y0, det.feltRect.x1, det.feltRect.y1);
+            ++gFail;
+        }
+        auto cam = [](const SceneBall& gb) {
+            const Rgb bc = ballColorRGB(gb.color);
+            const Hsv hb = rgbToHsv(bc.r, bc.g, bc.b);
+            const Hsv hf = rgbToHsv(34, 138, 84);
+            if (hb.s < 0.25 || hf.s < 0.25) return false;
+            const double dh = std::fabs(hb.h - hf.h);
+            return std::min(dh, 360.0 - dh) < 25.0;
+        };
+        int gt = 0, matched = 0;
+        for (const auto& gb : sc.balls) {
+            if (cam(gb)) continue;
+            ++gt;
+            for (const auto& d : det.balls)
+                if (d.number == gb.number &&
+                    d.logical.dist(gb.pos) < det.table.ballR * 1.5) {
+                    ++matched;
+                    break;
+                }
+        }
+        if (matched < gt) {
+            std::printf("FAIL same-hue bg: %d/%d balls under the bridged "
+                        "mask\n", matched, gt);
+            ++gFail;
+        }
+        std::printf("same-hue background: %d/%d balls, felt stays inside\n",
+                    matched, gt);
     }
 
     if (gFail == 0) {
