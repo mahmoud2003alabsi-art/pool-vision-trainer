@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -64,10 +65,12 @@ struct Parser {
         if (c == 'n') return lit("null");
         return number();
     }
-    void lit(const char* w) {
-        size_t n = std::strlen(w);
-        if (s.compare(i, n, w) != 0) return fail();
-        i += n;
+    // std::string_view instead of `strlen(w)`: same comparison, no C string
+    // function to reason about (the static analysis asks for a review of every
+    // strlen call site).
+    void lit(std::string_view w) {
+        if (s.compare(i, w.size(), w) != 0) return fail();
+        i += w.size();
     }
     void object() {
         ++i;  // '{'

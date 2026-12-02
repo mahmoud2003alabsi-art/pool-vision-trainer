@@ -28,7 +28,7 @@ if ! command -v agent-browser >/dev/null 2>&1; then
   exit 2
 fi
 if ! command -v python3 >/dev/null 2>&1; then echo "[!] python3 missing"; exit 2; fi
-if [ ! -x "$BIN" ]; then
+if [[ ! -x "$BIN" ]]; then
   echo "[!] no pool-trainer binary at '$BIN'"
   echo "    build it (cmake -S . -B build && cmake --build build) or set PV_BIN"
   exit 2
@@ -48,7 +48,7 @@ shot_stable() {  # url file: screenshot, retry while the frame is blank
   local url="$1" file="$2" try
   for try in 1 2 3 4; do
     agent-browser screenshot "$file" >/dev/null
-    [ "$HAVE_PIL" = 1 ] || return 0
+    [[ "$HAVE_PIL" == 1 ]] || return 0
     if python3 - "$file" <<'PYEOF'
 import sys
 from PIL import Image
@@ -125,16 +125,16 @@ run_case() {  # name w h page_file mode
   "$BIN" analyze "$OUT/$name.png" --out "$OUT/$name" >"$log" 2>&1 || rc=$?
   grep -E "table rect|cue stick|detected|detection failed" "$log" | sed 's/^/   /'
 
-  if [ "$mode" = accept ]; then
-    if [ "$rc" != 0 ]; then
+  if [[ "$mode" == accept ]]; then
+    if [[ "$rc" != 0 ]]; then
       fail "$name: analyze exited $rc on a real table capture"
     else
       # Screen-proofing: whatever the viewport, the felt must be found and the
       # balls on it must be detected.
       local balls
       balls="$(sed -n 's/^detected \([0-9]*\) balls.*/\1/p' "$log" | head -1)"
-      if [ -z "$balls" ]; then fail "$name: no 'detected N balls' line";
-      elif [ "$balls" -lt 1 ]; then fail "$name: detected $balls balls";
+      if [[ -z "$balls" ]]; then fail "$name: no 'detected N balls' line";
+      elif [[ "$balls" -lt 1 ]]; then fail "$name: detected $balls balls";
       else note "detected $balls ball(s)"; fi
       coverage "$OUT/$name.png" "$OUT/$name" accept 0.30 \
         || fail "$name: felt coverage gate did not accept a real table"
@@ -143,7 +143,7 @@ run_case() {  # name w h page_file mode
     # The trap: a browser window in front of the game. Either the detector
     # refuses the frame, or the coverage gate must reject it - what must NOT
     # happen is a confident full-frame table detection.
-    if [ "$rc" = 0 ]; then
+    if [[ "$rc" == 0 ]]; then
       coverage "$OUT/$name.png" "$OUT/$name" reject 0.30 \
         || fail "$name: trap capture was ACCEPTED as a table (coverage >= 0.30)"
     else
@@ -161,7 +161,7 @@ run_case trap_browser   1920 1080 "$HERE/live_site/trap.html" reject
 agent-browser close >/dev/null 2>&1 || true
 
 echo
-if [ "$FAILS" != 0 ]; then
+if [[ "$FAILS" != 0 ]]; then
   echo "live test: $FAILS case(s) FAILED -> $OUT"
   exit 1
 fi

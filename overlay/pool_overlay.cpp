@@ -290,12 +290,17 @@ void applyIni(Args& a, const std::wstring& path) {
     // to the next NUL — i.e. the REST OF THE FILE — so any saved window title
     // came back as multi-line garbage that matched no window.
     std::string text;
-    LARGE_INTEGER sz{};
-    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart < (4 << 20)) {
-        text.resize(static_cast<size_t>(sz.QuadPart));
+    // GetFileSize, not GetFileSizeEx: LARGE_INTEGER is a union, so a
+    // value-initialised one has LowPart as its ACTIVE member and reading
+    // QuadPart afterwards is type punning (undefined behaviour in C++, and what
+    // the static analysis flags here). The file is capped at 4 MiB, so the high
+    // DWORD only has to be zero.
+    DWORD hi = 0;
+    const DWORD lo = GetFileSize(f, &hi);
+    if (lo != INVALID_FILE_SIZE && hi == 0 && lo > 0 && lo < (4u << 20)) {
+        text.resize(lo);
         DWORD got = 0;
-        if (!ReadFile(f, &text[0], static_cast<DWORD>(text.size()), &got,
-                      nullptr))
+        if (!ReadFile(f, &text[0], lo, &got, nullptr))
             text.clear();
         else
             text.resize(got);

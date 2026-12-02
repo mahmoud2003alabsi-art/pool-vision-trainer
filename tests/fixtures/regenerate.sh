@@ -31,7 +31,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 BIN="${PV_BIN:-$ROOT/build/pool-trainer}"
 SEEDS="${*:-1 2 3}"
 
-if [ ! -x "$BIN" ]; then
+if [[ ! -x "$BIN" ]]; then
   echo "[!] no pool-trainer binary at '$BIN'"
   echo "    build it first (cmake -S . -B build && cmake --build build)"
   echo "    or point PV_BIN at one"
@@ -51,7 +51,7 @@ for s in $SEEDS; do CASES="$CASES
 table_seed$s	--random --seed $s"; done
 
 while IFS=$'\t' read -r name args; do
-  [ -n "$name" ] || continue
+  [[ -n "$name" ]] || continue
   echo "== $name ${args:-(curated demo)}"
   # shellcheck disable=SC2086
   "$BIN" demo --out "$TMP/$name" $args >/dev/null

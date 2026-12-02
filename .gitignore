@@ -9,3 +9,8 @@ demo_output/
 !docs/*.png
 !tests/fixtures/*.png
 core
+
+# pool_tests_main runs the real CLI in-process and needs somewhere to write its
+# demo/analyze/tune/simulate output: a directory next to the test binary, so it
+# is never a world-writable /tmp path.
+pv_cli_test/

@@ -156,7 +156,10 @@ int main() {
     // in CI (which runs the real binary); here only the in-process-safe ones.
 
     // ---- 4. end to end: demo -> analyze -> tune --save -----------------
-    const fs::path tmp = fs::temp_directory_path() / "pool_trainer_main_test";
+    // Next to the test binary (ctest runs each test in the build tree), NOT in
+    // /tmp: a world-writable directory is how a test gets its files swapped
+    // under it, and it is what the security scan flags here.
+    const fs::path tmp = fs::path("pv_cli_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);

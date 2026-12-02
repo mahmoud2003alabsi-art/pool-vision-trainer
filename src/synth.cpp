@@ -84,6 +84,9 @@ SynthScene randomScene(unsigned seed) {
     std::vector<int> deck;
     for (int i = 1; i <= 7; ++i) deck.push_back(i);
     for (int i = 9; i <= 15; ++i) deck.push_back(i);
+    // mt19937 on purpose: this is scene layout variety for the detection
+    // fixtures, not a secret. Nothing here needs cryptographic randomness (a
+    // static-analysis review point, answered once instead of per call site).
     std::shuffle(deck.begin(), deck.end(), rng);
 
     int n = 4 + static_cast<int>(rng() % 4);  // 4..7 object balls

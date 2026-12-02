@@ -64,6 +64,10 @@ struct Sample {
 // speed scale: the power -> velocity conversion must use the SAME params the
 // simulation runs with, otherwise a tuned maxShotSpeed silently rescales the
 // speed noise against the default.
+// mt19937 on purpose: this is a Monte-Carlo noise model for shot success
+// probability, not a secret. Deterministic and seedable is a FEATURE here (the
+// same layout must give the same number), and nothing derived from it is used
+// for security.
 Sample perturb(double power, double spinF, double spinS, const NoiseModel& nm,
                const PhysicsParams& p, std::mt19937& rng) {
     Sample s;
