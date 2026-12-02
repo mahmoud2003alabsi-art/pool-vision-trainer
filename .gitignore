@@ -14,3 +14,4 @@ core
 # demo/analyze/tune/simulate output: a directory next to the test binary, so it
 # is never a world-writable /tmp path.
 pv_cli_test/
+analysis/

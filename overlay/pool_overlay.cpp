@@ -1128,6 +1128,29 @@ void drawGuides(const pool::DetectResult& det, const std::vector<pool::Shot>& sh
     };
     const int ballPx = std::max(3, static_cast<int>(tbl.ballR * scaleW() / tbl.w));
 
+    // Every guide pixel stays INSIDE the detected table: with a broken
+    // mapping (wrong quad, a forced rect off the felt, a garbage ini value)
+    // the trajectory polylines used to run past the game-window edge and
+    // across the desktop (real user capture, 8 Ball Pool). The clip is the
+    // felt rect - or the quad hull - plus two ball radii so cushion-edge ball
+    // circles survive; SaveDC/RestoreDC leave the caller's frame DC state
+    // exactly as beginFrame() set it up.
+    const int clipSave = SaveDC(dc);
+    {
+        double cx0 = f.x0, cy0 = f.y0, cx1 = f.x1, cy1 = f.y1;
+        if (det.hasQuad) {
+            cx0 = std::min(det.quadPx.tl.x, det.quadPx.bl.x);
+            cy0 = std::min(det.quadPx.tl.y, det.quadPx.tr.y);
+            cx1 = std::max(det.quadPx.tr.x, det.quadPx.br.x);
+            cy1 = std::max(det.quadPx.bl.y, det.quadPx.br.y);
+        }
+        const int cm = 2 * ballPx;
+        IntersectClipRect(dc, static_cast<int>(cx0) - cm,
+                          static_cast<int>(cy0) - cm,
+                          static_cast<int>(cx1) + cm,
+                          static_cast<int>(cy1) + cm);
+    }
+
     // Table border (detected felt outline, perspective-corrected).
     {
         HPEN pen = CreatePen(PS_SOLID, 2, RGB(110, 195, 255));
@@ -1276,6 +1299,7 @@ void drawGuides(const pool::DetectResult& det, const std::vector<pool::Shot>& sh
             DeleteObject(ypen);
         }
     }
+    RestoreDC(dc, clipSave);
     // NOTE: `dc` is the caller's off-screen memory DC from beginFrame(); it is
     // NOT released here. ReleaseDC() only applies to a DC obtained with
     // GetDC()/GetWindowDC() on that window, so the old ReleaseDC(g_ov, dc)
@@ -1318,6 +1342,26 @@ void drawSimPreview(const pool::DetectResult& det, const std::vector<pool::Ball>
             return POINT{static_cast<LONG>(f.x0 + l.x / tbl.w * f.w()),
                          static_cast<LONG>(f.y0 + l.y / tbl.h * f.h())};
         };
+        const int ballPx =
+            std::max(3, static_cast<int>(tbl.ballR * f.w() / tbl.w));
+        // Clip to the table like drawGuides(): the aim ray below is
+        // deliberately over-long (it must reach any cushion) and without a
+        // clip region it paints across the desktop past the game window.
+        const int clipSave = SaveDC(dc);
+        {
+            double cx0 = f.x0, cy0 = f.y0, cx1 = f.x1, cy1 = f.y1;
+            if (det.hasQuad) {
+                cx0 = std::min(det.quadPx.tl.x, det.quadPx.bl.x);
+                cy0 = std::min(det.quadPx.tl.y, det.quadPx.tr.y);
+                cx1 = std::max(det.quadPx.tr.x, det.quadPx.br.x);
+                cy1 = std::max(det.quadPx.bl.y, det.quadPx.br.y);
+            }
+            const int cm = 2 * ballPx;
+            IntersectClipRect(dc, static_cast<int>(cx0) - cm,
+                              static_cast<int>(cy0) - cm,
+                              static_cast<int>(cx1) + cm,
+                              static_cast<int>(cy1) + cm);
+        }
         // Extend the aim ray from the cue ball in pixel space.
         for (size_t i = 0; i < balls.size(); ++i) {
             if (balls[i].id != 0) continue;
@@ -1372,6 +1416,7 @@ void drawSimPreview(const pool::DetectResult& det, const std::vector<pool::Ball>
             SelectObject(dc, ob);
             DeleteObject(br);
         }
+        RestoreDC(dc, clipSave);
     }
     // `dc` belongs to the caller's frame (beginFrame), see drawGuides().
 }

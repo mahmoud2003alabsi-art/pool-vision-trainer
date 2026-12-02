@@ -101,6 +101,22 @@ bool sameScene(const SynthScene& a, const SynthScene& b) {
     return true;
 }
 
+// A ball whose own hue sits inside the felt hue is invisible to ANY colour-
+// mask detector (green 6/14 on green cloth, blue 2/10 on 8BP blue): the felt
+// mask swallows it. Recovery metrics skip those pairs; everything else must
+// be found on every cloth colour.
+bool camouflaged(const SceneBall& b, Rgb felt) {
+    Rgb bc = ballColorRGB(b.color);
+    Hsv hb = rgbToHsv(bc.r, bc.g, bc.b);
+    Hsv hf = rgbToHsv(felt.r, felt.g, felt.b);
+    if (hb.s < 0.25 || hf.s < 0.25) return false;  // white/black/gray cloth
+    double dh = std::fabs(hb.h - hf.h);
+    dh = std::min(dh, 360.0 - dh);
+    return dh < 25.0;
+}
+
+const Rgb kGreenFelt{34, 138, 84};
+
 }  // namespace
 
 int main() {
@@ -177,8 +193,10 @@ int main() {
             if (threw) continue;
             ++scenes;
             CHECK(!det.balls.empty());
-            int matched = 0, eight = 0;
+            int matched = 0, eight = 0, gtBalls = 0;
             for (const auto& gb : sc.balls) {
+                if (camouflaged(gb, kGreenFelt)) continue;  // invisible by physics
+                ++gtBalls;
                 double best = 1e30;
                 const Detection* bd = nullptr;
                 for (const auto& d : det.balls) {
@@ -191,11 +209,14 @@ int main() {
                     if (gb.number == 8) eight = 1;
                 }
             }
-            totalGt += static_cast<int>(sc.balls.size());
+            totalGt += gtBalls;
             totalMatched += matched;
             scenesWithEight += eight;
-            // Every scene keeps most of its balls, and the 8-ball is found.
-            double ratio = matched / static_cast<double>(sc.balls.size());
+            // Every scene keeps most of its visible balls, and the 8-ball is
+            // found.
+            double ratio = gtBalls > 0
+                               ? matched / static_cast<double>(gtBalls)
+                               : 1.0;
             if (ratio < 0.75) {
                 std::printf("FAIL randomScene(%u): only %d/%zu balls "
                             "recovered\n", seed, matched, sc.balls.size());
@@ -212,6 +233,70 @@ int main() {
         CHECK(totalMatched >= totalGt * 3 / 4);
         std::printf("synth round trip: %d/%d balls recovered\n", totalMatched,
                     totalGt);
+    }
+
+    // 4b. Every table colour: green (classic), blue (8 Ball Pool), red
+    //     (tournament) and gray (broadcast) cloth. The felt must be found,
+    //     the visible balls recovered and the 8-ball present on each.
+    {
+        const Rgb felts[] = {kGreenFelt, Rgb{23, 62, 132}, Rgb{122, 28, 34},
+                             Rgb{72, 76, 82}};
+        const char* names[] = {"green", "blue", "red", "gray"};
+        for (size_t f = 0; f < 4; ++f) {
+            for (unsigned seed : {4u, 8u}) {
+                SynthScene sc = randomScene(seed);
+                Image img = renderSynth(sc, seed, felts[f]);
+                DetectResult det;
+                bool threw = false;
+                try {
+                    det = detectBalls(img);
+                } catch (const std::exception& e) {
+                    std::printf("FAIL felt %s seed %u: %s\n", names[f], seed,
+                                e.what());
+                    ++gFail;
+                    threw = true;
+                }
+                if (threw) continue;
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "felt %s seed %u", names[f],
+                              seed);
+                // The cloth rectangle covers most of the rendered felt.
+                if (det.feltRect.w() < img.w * 0.6 ||
+                    det.feltRect.h() < img.h * 0.6) {
+                    std::printf("FAIL %s: felt rect (%.0f,%.0f)-(%.0f,%.0f) "
+                                "in %dx%d\n", tag, det.feltRect.x0,
+                                det.feltRect.y0, det.feltRect.x1,
+                                det.feltRect.y1, img.w, img.h);
+                    ++gFail;
+                }
+                int gt = 0, matched = 0, eight = 0;
+                for (const auto& gb : sc.balls) {
+                    if (camouflaged(gb, felts[f])) continue;
+                    ++gt;
+                    double best = 1e30;
+                    const Detection* bd = nullptr;
+                    for (const auto& d : det.balls) {
+                        double dd = d.logical.dist(gb.pos);
+                        if (dd < best) { best = dd; bd = &d; }
+                    }
+                    if (bd && best < det.table.ballR * 1.5 &&
+                        bd->number == gb.number) {
+                        ++matched;
+                        if (gb.number == 8) eight = 1;
+                    }
+                }
+                if (gt > 0 && matched < gt * 3 / 4) {
+                    std::printf("FAIL %s: only %d/%d visible balls recovered\n",
+                                tag, matched, gt);
+                    ++gFail;
+                }
+                if (!eight) {
+                    std::printf("FAIL %s: eight ball not recovered\n", tag);
+                    ++gFail;
+                }
+            }
+        }
+        std::printf("felt colour matrix: 4 cloths x 2 seeds checked\n");
     }
 
     // 5. ballColorRGB documents the classifier's colour expectations.

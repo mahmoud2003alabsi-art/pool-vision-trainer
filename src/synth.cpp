@@ -108,7 +108,7 @@ SynthScene randomScene(unsigned seed) {
     return s;
 }
 
-Image renderSynth(const SynthScene& scene, unsigned noiseSeed) {
+Image renderSynth(const SynthScene& scene, unsigned noiseSeed, Rgb felt) {
     const TableSpec& t = scene.table;
     const int margin = 18;  // wood frame thickness in px
     Image img;
@@ -124,7 +124,7 @@ Image renderSynth(const SynthScene& scene, unsigned noiseSeed) {
             img.set(x, y, 84, 52, 24);
 
     // Felt with per-pixel noise (keeps the classifier honest).
-    const unsigned char fr = 34, fg = 138, fb = 84;
+    const unsigned char fr = felt.r, fg = felt.g, fb = felt.b;
     for (int y = margin; y < img.h - margin; ++y) {
         for (int x = margin; x < img.w - margin; ++x) {
             int nz = static_cast<int>(noiseRng() % 13) - 6;
@@ -151,8 +151,13 @@ Image renderSynth(const SynthScene& scene, unsigned noiseSeed) {
     const double R = t.ballR;
     for (const auto& b : scene.balls) {
         Vec2 c = toPx(b.pos);
-        // Shadow (dark felt tone — the detector treats it as felt).
-        drawCircle(img, c + Vec2{3, 4}, R * 1.02, {26, 96, 58}, 1, true);
+        // Shadow (dark felt tone — the detector treats it as felt), derived
+        // from the cloth colour so it stays "felt" on every table style.
+        drawCircle(img, c + Vec2{3, 4}, R * 1.02,
+                   Rgb{static_cast<unsigned char>(fr * 70 / 100),
+                       static_cast<unsigned char>(fg * 70 / 100),
+                       static_cast<unsigned char>(fb * 70 / 100)},
+                   1, true);
 
         Rgb col = ballColorRGB(b.color);
         if (b.kind == "stripe") {

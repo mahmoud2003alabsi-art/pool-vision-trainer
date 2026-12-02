@@ -268,6 +268,15 @@ Rect dominantSurfaceRect(const Image& img, std::vector<uint8_t>& surface,
     }
     int bestBin = -1;
     long bestCnt = 0;
+    // A tier only wins with REAL support, and the mid tier needs more of it
+    // than the others: without floors the first tier accepted a 600-px stripe
+    // band of one ball on a gray broadcast cloth, and the mid tier accepted a
+    // WOOD FRAME (9.8% of a synth image) whose match window then fragmented
+    // into an implausible rect - both before the search ever reached the tier
+    // holding the 400k-px felt ("no table region found"). Real felts clear
+    // these bars comfortably (8BP felt ~22% of a 1080p capture, Pool Club
+    // ~17%, a tight crop ~80%), while rails, frames, trays and icons do not.
+    const double kMinSupportFrac[3] = {0.05, 0.12, 0.05};
     for (int pass = 0; pass < 3 && bestBin < 0; ++pass) {
         for (int bin = 0; bin < 16 * 16 * 16; ++bin) {
             int r = ((bin >> 8) & 15) * 16 + 8;
@@ -280,6 +289,14 @@ Rect dominantSurfaceRect(const Image& img, std::vector<uint8_t>& surface,
             bool white = c.s < 0.10 && c.v > 0.93;
             bool dull = c.s < kPassS[pass];
             if (dark || white || dull) continue;
+            // The bin must hold pixels of its OWN: smoothing lets an empty
+            // neighbour borrow the felt's ridge count while its centre colour
+            // (teal-ish for a gray cloth) sits outside the felt's match
+            // window, which then emptied the surface mask.
+            if (hist[bin] == 0) continue;
+            if (smooth[bin] <
+                static_cast<long>(kMinSupportFrac[pass] * static_cast<double>(n)))
+                continue;
             if (smooth[bin] > bestCnt) { bestCnt = smooth[bin]; bestBin = bin; }
         }
     }
@@ -414,8 +431,16 @@ bool fitTrapezoid(const std::vector<uint8_t>& surface, int w, int h,
                   const Rect& seed, Quad& q) {
     int y0 = std::max(0, static_cast<int>(seed.y0) - 2);
     int y1 = std::min(h - 1, static_cast<int>(seed.y1) + 2);
-    int wx0 = std::max(0, static_cast<int>(seed.x0 - 0.30 * seed.w()) - 8);
-    int wx1 = std::min(w - 1, static_cast<int>(seed.x1 + 0.30 * seed.w()) + 8);
+    // The seed is the bounding box of the LARGEST green component, so every
+    // felt pixel of the table is inside it BY DEFINITION. The old window added
+    // 30% of the table width on each side, and the per-row first/last green
+    // pixel then picked up green that is not the table at all - a pool logo or
+    // a game thumbnail next to the browser canvas, the ball-return tray beside
+    // the rail (both in a Pool Club capture) - and those outliers dragged the
+    // edge fits a hundred pixels off, projecting pockets and guides outside the
+    // table. Only a small margin for anti-aliasing remains.
+    int wx0 = std::max(0, static_cast<int>(seed.x0) - 8);
+    int wx1 = std::min(w - 1, static_cast<int>(seed.x1) + 8);
     std::vector<double> xmin, xmax, ys;
     for (int y = y0; y <= y1; ++y) {
         int lo = -1, hi = -1;
@@ -494,11 +519,13 @@ bool fitTrapezoid(const std::vector<uint8_t>& surface, int w, int h,
         if (spans[i] < 0.45 * medSpan) continue;
         double y = ys[i];
         double lo = la + lb * y, hi = ra + rb * y;
-        outSum += std::max(0.0, lo - xmin[i]) +
-                  std::max(0.0, xmax[i] - hi);
+        // Symmetric: the old one-sided sum only punished felt left OUTSIDE the
+        // quad, so a quad fitted WIDER than the felt (pulled by stray green)
+        // sailed through while projecting logical points onto the page chrome.
+        outSum += std::fabs(lo - xmin[i]) + std::fabs(xmax[i] - hi);
         spanSum += xmax[i] - xmin[i];
     }
-    if (spanSum <= 0 || outSum > 0.08 * spanSum) return false;
+    if (spanSum <= 0 || outSum > 0.10 * spanSum) return false;
     double topW = cand.tr.x - cand.tl.x, botW = cand.br.x - cand.bl.x;
     // Trapezoid gate: only accept when the felt actually widens toward the
     // bottom by more than 6% — flat tables keep the rectangle path.
@@ -862,7 +889,20 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             for (int x = lo; x < hi; ++x) {
                 if (x < 0 || x >= w) continue;
                 size_t i = static_cast<size_t>(y) * w + x;
-                if (!surface[i]) ballish[i] = 1;
+                if (!surface[i]) {
+                    ballish[i] = 1;
+                    continue;
+                }
+                // Near-black low-chroma pixels are a ball (the 8) or a pocket
+                // hole, never cloth: on a gray broadcast felt the black ball's
+                // v sits INSIDE the felt's generous value window and the
+                // surface matcher swallowed it, so the 8-ball vanished
+                // (synth gray cloth). Felt shadows keep their chroma and stay
+                // surface. Pocket holes re-appear here too but the anchor
+                // exclusion drops them, exactly as on green felts.
+                const unsigned char* px = &img.px[i * 3];
+                Hsv cc = rgbToHsv(px[0], px[1], px[2]);
+                if (cc.v < feltMedV - 0.12 && cc.s < 0.25) ballish[i] = 1;
             }
         }
     }
@@ -981,21 +1021,49 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
         }
         if (areas.empty())
             throw std::runtime_error("no ball-like blobs found inside the table");
-        std::sort(areas.begin(), areas.end());
-        // 25th percentile: single balls dominate the small end, while merged
-        // clusters (Pool Club style) inflate the median and made every
-        // circle oversize. Flat-table games are all singles, so p25 == median.
-        double p25A = areas[areas.size() / 4];
-        ballR = std::sqrt(p25A / kPi);
-        // Clamp against the table-size expectation (rect/quad width scales
-        // the logical ballR) so noise specks and merged blobs cannot drift.
+        // Radius from DISC-shaped blobs only. Merged clusters, the cue stick
+        // and aim-line remnants are not discs, and on art styles where a ball
+        // colour sits close to the felt (Pool Club's green ball on green felt)
+        // most of a ball erodes out of the mask, leaving small fragments: the
+        // 25th percentile of the RAW list then measured a fragment (109 px on a
+        // real capture) and shrank every search circle to a third of a ball.
+        // A disc fills ~pi/4 of its bbox; a 2-ball merge fills ~0.5 with an
+        // aspect of ~1.5+, a stick fills ~0.1.
+        std::vector<long> round;
+        for (const auto& b : blobs) {
+            if (b.area < opt.areaMin) continue;
+            if (nearAnyAnchor(b, pocketExclPre)) continue;
+            const double bw = b.bbox.w(), bh = b.bbox.h();
+            if (bw <= 0 || bh <= 0) continue;
+            const double aspect = bw / bh;
+            if (aspect < 0.7 || aspect > 1.4) continue;
+            const double fill = static_cast<double>(b.area) / (bw * bh);
+            if (fill < 0.60) continue;
+            round.push_back(b.area);
+        }
+        // The table width fixes the scale: logical ballR per logical width is
+        // exact, so expectedR is already within a few percent on every capture
+        // tested (8 Ball Pool 12.9 vs 12.4 measured, Pool Club 12.7 vs ~12).
+        // Blob areas only NUDGE it. Estimating the scale FROM blobs alone let
+        // an eroded fragment (a green ball on green felt keeps ~a third of its
+        // disc, and that fragment is itself disc-shaped inside its tiny bbox)
+        // set the radius for the whole table - every search circle shrank to a
+        // third of a ball and the pockets turned into detections.
         double scaleW = hasQuad
                             ? ((quad.tr.x - quad.tl.x) +
                                (quad.br.x - quad.bl.x)) / 2
                             : field.w();
         double expectedR = scaleW / logical.w * logical.ballR;
+        double rBlob = -1.0;
+        if (!round.empty()) {
+            std::sort(round.begin(), round.end());
+            rBlob = std::sqrt(static_cast<double>(round[round.size() / 2]) / kPi);
+        }
         if (expectedR > 2.0)
-            ballR = clampd(ballR, 0.55 * expectedR, 1.45 * expectedR);
+            ballR = rBlob > 0.0 ? clampd(rBlob, 0.85 * expectedR, 1.15 * expectedR)
+                                : expectedR;
+        else
+            ballR = rBlob > 0.0 ? rBlob : 2.0;
     }
 
     // Final exclusion radius around the pocket anchors. The kept-blob window
@@ -1187,9 +1255,12 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             cc.area = static_cast<long>(kPi * sr * sr);
             cc.bbox = Rect{sc.x - sr, sc.y - sr, sc.x + sr, sc.y + sr};
             parts.push_back(cc);
-            // Erase a FULL ball radius: a smaller eraser re-finds a
-            // second disc inside the same ball (two detections 13px
-            // apart), which then poisons the cue isolation vote.
+            // Erase a FULL ball radius: a smaller eraser leaves the accepted
+            // ball's outer ring glued to the touching neighbour, which then
+            // shifts the neighbour's centroid off the real ball (synth round
+            // trip dropped from 60/60 to 51/60). Re-finding the same ball is
+            // impossible either way: a full-radius erase leaves no 0.72R disc
+            // behind, and the 1.35R geometric gate rejects anything closer.
             int er = static_cast<int>(sr) + 1;
             for (int yy = static_cast<int>(sc.y) - er;
                  yy <= static_cast<int>(sc.y) + er; ++yy)
@@ -1273,7 +1344,59 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             } else {
                 parts.push_back(c);
             }
-        } else {
+        } else if (c.area >= opt.areaMin) {
+            // Same-hue-as-felt balls (a green 6/14 on a green table, in every
+            // game that draws them) erode to a crescent or ring: the felt-
+            // coloured core is masked OUT, so no inscribed 0.72R disc exists
+            // and the cluster splitter drops them. Their signature is the
+            // hole: a round felt-coloured centre inside a ball-sized bbox
+            // ringed by outline/stripe/number pixels. Accept those at the
+            // bbox centre - the erosion is symmetric, so the centre IS the
+            // ball centre (synth scene 4 stripe-14: d 7.5 px with a wrong
+            // half-size radius, 138 px without this path).
+            double bw = c.bbox.w(), bh = c.bbox.h();
+            // A stripe erodes to a horizontal BAND (the white stripe survives,
+            // the green cap matches the felt), so the bbox may be as short as
+            // one radius; a solid same-hue ball leaves its outline ring. Both
+            // keep the ball centre inside a felt-coloured hole.
+            bool annulus = bw > 1.1 * ballR && bw < 2.8 * ballR &&
+                           bh > 0.8 * ballR && bh < 2.8 * ballR &&
+                           bw / bh < 2.6;
+            if (annulus) {
+                Vec2 cc{(c.bbox.x0 + c.bbox.x1) / 2, (c.bbox.y0 + c.bbox.y1) / 2};
+                long hole = 0, tot = 0;
+                double hr = 0.55 * ballR;
+                for (int yy = static_cast<int>(cc.y - hr);
+                     yy <= static_cast<int>(cc.y + hr); ++yy) {
+                    for (int xx = static_cast<int>(cc.x - hr);
+                         xx <= static_cast<int>(cc.x + hr); ++xx) {
+                        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                        double dx = xx - cc.x, dy = yy - cc.y;
+                        if (dx * dx + dy * dy > hr * hr) continue;
+                        ++tot;
+                        Hsv cc2 = rgbToHsv(img.px[(static_cast<size_t>(yy) * w + xx) * 3],
+                                           img.px[(static_cast<size_t>(yy) * w + xx) * 3 + 1],
+                                           img.px[(static_cast<size_t>(yy) * w + xx) * 3 + 2]);
+                        double hd = std::fabs(cc2.h - feltHue.h);
+                        hd = std::min(hd, 360.0 - hd);
+                        if (std::fabs(cc2.s - feltHue.s) < 0.32 &&
+                            std::fabs(cc2.v - feltHue.v) < 0.32 &&
+                            (hd < 20.0 || cc2.s < 0.12)) ++hole;
+                    }
+                }
+                if (tot > 0 && hole > tot * 0.7) {
+                    Blob acc = c;
+                    acc.cx = cc.x;
+                    acc.cy = cc.y;
+                    acc.area = static_cast<long>(kPi * ballR * ballR);
+                    acc.bbox = Rect{cc.x - ballR, cc.y - ballR, cc.x + ballR,
+                                    cc.y + ballR};
+                    kept.push_back(Raw{acc});
+                    continue;
+                }
+            }
+        }
+        if (!ok && c.area >= opt.areaMin) {
             // Merged structures — cue + stick, cue + aim line + ghost disc
             // + an object ball, touching clusters — still contain ball-
             // sized inscribed discs. Probe count scales with the blob's
@@ -1453,10 +1576,15 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
 
         // Felt-texture fragments (shadow bands, gradient clumps) carry the
         // felt's own color — real balls never do. Blue 8BP balls sit ~25deg
-        // away from the felt hue, so they survive this gate.
+        // away from the felt hue, so they survive this gate. A classified
+        // BLACK ball is exempt: blackRatio > 0.55 needs a uniformly near-
+        // black disc, which no felt fragment is, and on an achromatic felt
+        // (gray broadcast cloth) the felt hue is undefined (h=0, s=0) so the
+        // hue term of this gate is vacuous and it ate the 8-ball.
         double fhd = std::fabs(d.hue - feltHue.h);
         fhd = std::min(fhd, 360.0 - fhd);
-        if (usedFallback && std::fabs(d.sat - feltHue.s) < 0.25 &&
+        if (usedFallback && d.kind != "black" &&
+            std::fabs(d.sat - feltHue.s) < 0.25 &&
             std::fabs(d.val - feltHue.v) < 0.30 && fhd < 15.0)
             continue;
 
