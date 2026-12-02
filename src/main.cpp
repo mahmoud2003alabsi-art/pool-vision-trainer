@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <map>
 #include <cmath>
 #include <cstdio>
@@ -92,6 +93,8 @@ struct Args {
     double tableW = 900, tableH = 450;
     int maxRails = 2;
     int top = 3;
+    int frames = 240;             // bench: video frames / image passes
+    std::string cloth = "green";  // bench: synthetic felt colour name
     double power = -1.0;      // <0 = auto (minimum that pots)
     double contactX = 0, contactY = 0;  // cue contact point, ball-radius units
     double dirDeg = 0;        // manual aim direction (image axes, y down)
@@ -135,6 +138,12 @@ static const char* const kUsage =
     "  pool-trainer tune     <image> [--out DIR] [--table WxH]\n"
     "                        [--rect x0,y0,x1,y1] [--ballr N] [--tols S]\n"
     "                        [--tolv V] [--no-strip] [--save]\n"
+    "  pool-trainer bench    [image] [--frames N] [--seed N] [--cloth C]\n"
+    "                        video-responsiveness probe: runs the detection\n"
+    "                        pipeline over a synthetic 60 fps clip (moving\n"
+    "                        balls, per-frame noise) or N passes over image,\n"
+    "                        and reports latency percentiles, throughput vs\n"
+    "                        the 60/30 fps budgets, advice latency, jitter.\n"
     "  pool-trainer version\n"
     "  pool-trainer --help   this text\n"
     "\n"
@@ -314,6 +323,15 @@ Args parseArgs(int argc, char** argv) {
         } else if (s == "--max-rails")
             a.maxRails = flagRangeInt(s, need(s.c_str()), 0, 3);
         else if (s == "--top") a.top = flagRangeInt(s, need(s.c_str()), 1, 50);
+        else if (s == "--frames")
+            a.frames = flagRangeInt(s, need(s.c_str()), 1, 100000);
+        else if (s == "--cloth") {
+            a.cloth = need(s.c_str());
+            if (a.cloth != "green" && a.cloth != "blue" && a.cloth != "red" &&
+                a.cloth != "gray")
+                usageError("--cloth expects green|blue|red|gray, got '" +
+                           a.cloth + "'");
+        }
         else if (s == "--power") a.power = flagRange(s, need(s.c_str()), 0.05, 1.0);
         else if (s == "--random") a.random = true;
         else if (s == "--contact") {
@@ -355,7 +373,7 @@ Args parseArgs(int argc, char** argv) {
             if (a.window.empty()) usageError("--window must not be empty");
         }
         else if (s == "demo" || s == "analyze" || s == "version" ||
-                 s == "simulate" || s == "tune") a.cmd = s;
+                 s == "simulate" || s == "tune" || s == "bench") a.cmd = s;
         else if (s.size() > 1 && s[0] == '-' && s[1] == '-')
             usageError("unknown option '" + s + "'");
         else pos.push_back(s);
@@ -1147,6 +1165,236 @@ int runTune(const Image& img, const TableSpec& tableIn, const std::string& outDi
     return 0;
 }
 
+// ---- bench: video-responsiveness probe ------------------------------------
+// Feeds the detection pipeline a video-like stream - a synthetic 60 fps clip
+// (balls in motion, cushion/ball impacts, per-frame sensor noise) or repeated
+// passes over a real capture - and reports what a live overlay feels like:
+// per-frame latency percentiles, throughput against the 60/30 fps budgets,
+// on-demand advice latency and cue-position jitter. Rendering stays OUTSIDE
+// the timers: the numbers measure the work a live overlay pays for each
+// captured frame, which is the responsiveness a player actually feels.
+int runBench(const Args& a) {
+    using Clock = std::chrono::steady_clock;
+    auto toMs = [](Clock::duration d) {
+        return std::chrono::duration<double, std::milli>(d).count();
+    };
+    Rgb cloth{34, 138, 84};
+    if (a.cloth == "blue") cloth = Rgb{23, 62, 132};
+    else if (a.cloth == "red") cloth = Rgb{122, 28, 34};
+    else if (a.cloth == "gray") cloth = Rgb{72, 76, 82};
+
+    std::vector<double> detMs, advMs;
+    std::vector<Vec2> cueTrack;
+    size_t failed = 0;
+    int W = 0, H = 0;
+    std::string mode;
+
+    auto measureAdvice = [&](const Image& img) {
+        const auto t0 = Clock::now();
+        try {
+            DetectResult d = detectBalls(img);
+            std::vector<Ball> balls;
+            int cueIdx = -1;
+            for (size_t i = 0; i < d.balls.size(); ++i) {
+                Ball b;
+                b.id = d.balls[i].number;
+                b.kind = d.balls[i].kind;
+                b.color = d.balls[i].color;
+                b.pos = d.balls[i].logical;
+                b.r = d.table.ballR;
+                if (d.balls[i].kind == "cue" && cueIdx < 0)
+                    cueIdx = static_cast<int>(i);
+                balls.push_back(b);
+            }
+            Solver solver(d.table, balls, cueIdx,
+                          SolverOptions{a.maxRails, 80.0, 0.98});
+            std::vector<Shot> shots = solver.allShots();
+            adviseShots(d.table, balls, shots, cueIdx, std::max(1, a.top));
+            advMs.push_back(toMs(Clock::now() - t0));
+        } catch (const std::exception&) {
+            // Geometry-only frame (no cue ball): advice is not applicable.
+        }
+    };
+    auto oneDetect = [&](const Image& img) {
+        const auto t0 = Clock::now();
+        try {
+            DetectResult d = detectBalls(img);
+            for (const auto& b : d.balls)
+                if (b.kind == "cue") { cueTrack.push_back(b.px); break; }
+        } catch (const std::exception&) {
+            ++failed;
+        }
+        detMs.push_back(toMs(Clock::now() - t0));
+    };
+
+    if (!a.in.empty()) {
+        Image img;
+        try {
+            img = loadImage(a.in);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+        W = img.w;
+        H = img.h;
+        mode = "image loop: " + a.in;
+        for (int f = 0; f < a.frames; ++f) oneDetect(img);
+        measureAdvice(img);
+    } else {
+        mode = "synth 60 fps clip, seed " + std::to_string(a.seed) +
+               ", cloth " + a.cloth;
+        const SynthScene base = randomScene(a.seed);
+        const TableSpec tbl = base.table;
+        struct KB {
+            Vec2 p, v;
+            bool alive = true;
+        };
+        std::vector<KB> kb;
+        {
+            Vec2 cen{0, 0}, aim{1, 0};
+            int n = 0;
+            for (const auto& b : base.balls)
+                if (b.number != 0) { cen = cen + b.pos; ++n; }
+            if (n > 0) {
+                cen = Vec2{cen.x / n, cen.y / n};
+                for (const auto& b : base.balls)
+                    if (b.number == 0) aim = cen - b.pos;
+            }
+            const double len = std::hypot(aim.x, aim.y);
+            if (len > 1e-9) aim = Vec2{aim.x / len, aim.y / len};
+            for (const auto& b : base.balls) {
+                KB k;
+                k.p = b.pos;
+                if (b.number == 0) k.v = Vec2{aim.x * 700.0, aim.y * 700.0};
+                kb.push_back(k);
+            }
+        }
+        const double dt = 1.0 / 60.0;
+        const double r = tbl.ballR;
+        const PhysicsParams pp;
+        for (int f = 0; f < a.frames; ++f) {
+            if (f > 0) {
+                // Integrate one 60 fps step: rolling friction, cushion
+                // bounces, pocket capture and equal-mass ball impacts.
+                for (auto& k : kb) {
+                    if (!k.alive) continue;
+                    const double sp = std::hypot(k.v.x, k.v.y);
+                    if (sp > 0) {
+                        double ns = std::max(0.0, sp - pp.frictionDecel * dt);
+                        if (ns < pp.stopSpeed) ns = 0;
+                        k.v = Vec2{k.v.x * ns / sp, k.v.y * ns / sp};
+                        k.p = k.p + Vec2{k.v.x * dt, k.v.y * dt};
+                    }
+                    if (k.p.x < r && k.v.x < 0) {
+                        k.p.x = r;
+                        k.v.x *= -pp.restitutionCushion;
+                    }
+                    if (k.p.x > tbl.w - r && k.v.x > 0) {
+                        k.p.x = tbl.w - r;
+                        k.v.x *= -pp.restitutionCushion;
+                    }
+                    if (k.p.y < r && k.v.y < 0) {
+                        k.p.y = r;
+                        k.v.y *= -pp.restitutionCushion;
+                    }
+                    if (k.p.y > tbl.h - r && k.v.y > 0) {
+                        k.p.y = tbl.h - r;
+                        k.v.y *= -pp.restitutionCushion;
+                    }
+                    for (const auto& pk : tbl.pockets)
+                        if (std::hypot(k.p.x - pk.pos.x, k.p.y - pk.pos.y) <
+                            pp.pocketCapture) {
+                            k.alive = false;
+                            k.v = Vec2{0, 0};
+                        }
+                }
+                for (size_t i = 0; i < kb.size(); ++i)
+                    for (size_t j = i + 1; j < kb.size(); ++j) {
+                        KB& A = kb[i];
+                        KB& B = kb[j];
+                        if (!A.alive || !B.alive) continue;
+                        const Vec2 d = B.p - A.p;
+                        const double dist = std::hypot(d.x, d.y);
+                        if (dist <= 1e-9 || dist >= 2 * r) continue;
+                        const Vec2 n{d.x / dist, d.y / dist};
+                        const double rel =
+                            (A.v.x - B.v.x) * n.x + (A.v.y - B.v.y) * n.y;
+                        if (rel <= 0) continue;
+                        const double imp = (1.0 + pp.restitutionBall) * 0.5 * rel;
+                        A.v = A.v - Vec2{n.x * imp, n.y * imp};
+                        B.v = B.v + Vec2{n.x * imp, n.y * imp};
+                        const double push = (2 * r - dist) * 0.5;
+                        A.p = A.p - Vec2{n.x * push, n.y * push};
+                        B.p = B.p + Vec2{n.x * push, n.y * push};
+                    }
+            }
+            SynthScene sc = base;
+            sc.balls.clear();
+            for (size_t i = 0; i < base.balls.size(); ++i) {
+                if (!kb[i].alive) continue;
+                SceneBall sb = base.balls[i];
+                sb.pos = kb[i].p;
+                sc.balls.push_back(sb);
+            }
+            const Image img =
+                renderSynth(sc, 1000u + static_cast<unsigned>(f), cloth);
+            W = img.w;
+            H = img.h;
+            oneDetect(img);
+            if (f % 30 == 0) measureAdvice(img);
+        }
+    }
+
+    if (detMs.empty()) {
+        std::fprintf(stderr, "bench: no frames measured\n");
+        return 1;
+    }
+    std::vector<double> srt = detMs;
+    std::sort(srt.begin(), srt.end());
+    auto pct = [&](double q) {
+        return srt[static_cast<size_t>(q * static_cast<double>(srt.size() - 1))];
+    };
+    double sum = 0;
+    for (double v : detMs) sum += v;
+    const double mean = sum / static_cast<double>(detMs.size());
+    std::printf("bench: %zu frames %dx%d - %s\n", detMs.size(), W, H,
+                mode.c_str());
+    std::printf("detect ms: min %.2f  mean %.2f  med %.2f  p95 %.2f  p99 %.2f"
+                "  max %.2f\n",
+                srt.front(), mean, pct(0.50), pct(0.95), pct(0.99), srt.back());
+    std::printf("throughput: %.0f fps single-thread; 60 fps budget (16.7 ms)"
+                " used %.0f%%; 30 fps budget (33.3 ms) used %.0f%%\n",
+                mean > 0 ? 1000.0 / mean : 0.0, mean / 16.667 * 100.0,
+                mean / 33.333 * 100.0);
+    if (!advMs.empty()) {
+        double as = 0, amx = 0;
+        for (double v : advMs) {
+            as += v;
+            amx = std::max(amx, v);
+        }
+        std::printf("advice (solver + monte-carlo, top %d): mean %.2f ms  "
+                    "max %.2f ms  over %zu calls\n",
+                    std::max(1, a.top), as / static_cast<double>(advMs.size()),
+                    amx, advMs.size());
+        }
+    if (cueTrack.size() > 4) {
+        const size_t span = std::min<size_t>(60, cueTrack.size() / 4);
+        const size_t from = cueTrack.size() - span;
+        double js = 0;
+        size_t jn = 0;
+        for (size_t i = from + 1; i < cueTrack.size(); ++i) {
+            js += std::hypot(cueTrack[i].x - cueTrack[i - 1].x,
+                             cueTrack[i].y - cueTrack[i - 1].y);
+            ++jn;
+        }
+        if (jn > 0)
+            std::printf("cue jitter (last %zu frames): mean %.2f px/frame\n",
+                        jn, js / static_cast<double>(jn));
+    }
+    std::printf("failed frames: %zu\n", failed);
+    return failed < detMs.size() ? 0 : 1;
+}
+
 int runMain(int argc, char** argv) {
     Args a = parseArgs(argc, argv);
 
@@ -1237,6 +1485,8 @@ int runMain(int argc, char** argv) {
         std::string base = p.stem().string();
         return runTune(img, table, a.out, base, a);
     }
+
+    if (a.cmd == "bench") return runBench(a);
 
     // No command, or an unknown one: print the usage. Running with no
     // arguments used to exit 0 having done nothing at all.

@@ -281,6 +281,18 @@ int main() {
         }
     }
 
+    // 6. bench: the video-responsiveness probe must run clean on a synthetic
+    //    clip, on an image loop and on another cloth, and reject bad flags
+    //    with the usual exit codes.
+    {
+        CHECK(run({"bench", "--frames", "6"}) == 0);
+        CHECK(run({"bench", "--frames", "4", "--cloth", "blue"}) == 0);
+        CHECK(run({"bench", (tmp / "table.png").string(), "--frames", "3"}) == 0);
+        // Bad-flag probes (--frames 0, --cloth pink) stay in the CI bad-arg
+        // matrix: usageError() exits the process, which would kill this
+        // in-process test binary mid-run.
+    }
+
     fs::remove_all(tmp, ec);
 
     if (gFail == 0) std::printf("CLI / HUD tests OK\n");

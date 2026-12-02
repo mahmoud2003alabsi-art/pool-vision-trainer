@@ -40,6 +40,15 @@ jobs:
       - name: Round-trip (analyze the generated table image)
         run: ./build/pool-trainer analyze artifacts/table.png --out artifacts/roundtrip
 
+      # Video-responsiveness probe: a synthetic 60 fps clip plus an image loop.
+      # The overlay pays the detect cost per captured frame, so a latency
+      # regression here is a gameplay regression; CI prints the percentiles
+      # and fails on any crash in the bench path.
+      - name: Bench (synthetic video + image loop)
+        run: |
+          ./build/pool-trainer bench --frames 90
+          ./build/pool-trainer bench artifacts/table.png --frames 20
+
       # simulate and tune have their own argument handling, their own detection
       # overrides and their own output writers; CI used to run neither, so a
       # crash or a silently ignored flag in those paths reached releases.
@@ -123,6 +132,8 @@ jobs:
           # degrees, so simulate used to answer confidently for an aim the user
           # never asked for.
           check 2 "--dir out of range" ./build/pool-trainer simulate "$T" --dir -950
+          check 2 "--frames zero"      ./build/pool-trainer bench --frames 0
+          check 2 "--cloth unknown"    ./build/pool-trainer bench --cloth pink
           check 2 "missing command arg" ./build/pool-trainer analyze
           exit $fail
 
@@ -182,6 +193,9 @@ jobs:
           # line) instead of the solver/guideline one.
           ./build-asan/pool-trainer simulate asan-artifacts/table.png \
             --out asan-artifacts/sim-dir --dir 25
+          # The video probe under ASan/UBSan: moving-ball frames exercise the
+          # detection paths a static fixture never reaches.
+          ./build-asan/pool-trainer bench --frames 24
           ./build-asan/pool-trainer tune asan-artifacts/table.png \
             --out asan-artifacts/tune --save --ballr 12
           # Hostile inputs must produce a clean error (exit 1), never a signal.

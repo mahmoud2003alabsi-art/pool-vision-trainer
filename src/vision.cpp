@@ -227,8 +227,11 @@ bool plausibleTableRect(const Rect& r, int w, int h) {
 // Fallback for non-green tables (game screenshots with dark/gray felt):
 // quantize RGB, take the dominant surface color, mask everything within a
 // small tolerance and return the largest component's rect.
+// `pre` is detectBalls' full-frame HSV cache; passing it avoids a second
+// per-pixel conversion on the fallback/manual path.
 Rect dominantSurfaceRect(const Image& img, std::vector<uint8_t>& surface,
-                         const DetectOptions& opt, Hsv* dhOut = nullptr) {
+                         const DetectOptions& opt, Hsv* dhOut = nullptr,
+                         const std::vector<Hsv>* pre = nullptr) {
     const int w = img.w, h = img.h;
     const size_t n = static_cast<size_t>(w) * h;
     std::vector<long> hist(16 * 16 * 16, 0);
@@ -309,7 +312,9 @@ Rect dominantSurfaceRect(const Image& img, std::vector<uint8_t>& surface,
                       static_cast<unsigned char>(((bestBin >> 4) & 15) * 16 + 8),
                       static_cast<unsigned char>((bestBin & 15) * 16 + 8));
     for (size_t i = 0; i < n; ++i) {
-        Hsv c = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1], img.px[i * 3 + 2]);
+        const Hsv c = pre ? (*pre)[i]
+                          : rgbToHsv(img.px[i * 3], img.px[i * 3 + 1],
+                                     img.px[i * 3 + 2]);
         if (c.v < 0.10) continue;  // holes, deep shadows, black background
         // White balls and the aim guideline must never count as surface:
         // on light felts their s/v sit inside the felt's match windows and
@@ -549,13 +554,31 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                                  std::to_string(n * 3) + " for " +
                                  std::to_string(w) + "x" + std::to_string(h));
 
+    // Per-frame HSV cache. The surface mask, the dominant-colour matcher, the
+    // adaptive re-threshold, the felt medians, the dark-ball rule and the cue
+    // white mask each converted every pixel on their own - four or more full-
+    // frame rgbToHsv passes per analysed frame. One conversion up front,
+    // reused by every full-frame pass inside detectBalls, is a straight
+    // constant-factor win on the live path (measured with `bench`).
+    std::vector<Hsv> hc(n);
+    for (size_t i = 0; i < n; ++i)
+        hc[i] = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1], img.px[i * 3 + 2]);
+
     // 1. Green felt mask (classic tables + the synthetic demo).
     std::vector<uint8_t> surface(n, 0);
+    int gx0 = w, gy0 = h, gx1 = -1, gy1 = -1;  // green-mask bounding box
     for (size_t i = 0; i < n; ++i) {
-        Hsv c = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1], img.px[i * 3 + 2]);
+        const Hsv& c = hc[i];
         if (c.h >= opt.feltHueMin && c.h <= opt.feltHueMax &&
-            c.s >= opt.feltSatMin && c.v >= opt.feltValMin)
+            c.s >= opt.feltSatMin && c.v >= opt.feltValMin) {
             surface[i] = 1;
+            const int x = static_cast<int>(i % static_cast<size_t>(w));
+            const int y = static_cast<int>(i / static_cast<size_t>(w));
+            if (x < gx0) gx0 = x;
+            if (x > gx1) gx1 = x;
+            if (y < gy0) gy0 = y;
+            if (y > gy1) gy1 = y;
+        }
     }
 
     // 2. Largest green component -> candidate table rect. Game screenshots
@@ -599,7 +622,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
         // mask for the ballish pass via the dominant-color matcher, which
         // works on any felt color; the auto rect is ignored.
         std::fill(surface.begin(), surface.end(), 0);
-        dominantSurfaceRect(img, surface, opt, &feltHue);
+        dominantSurfaceRect(img, surface, opt, &feltHue, &hc);
         best = forced;
         usedFallback = true;
     } else {
@@ -608,10 +631,17 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
         // largest component is the whole felt again. The original mask is
         // kept for the ball pass (dilation must not eat ball edges).
         std::vector<uint8_t> surfD = surface;
+        // Dilate only inside the green mask's bounding box. On a non-green
+        // capture the mask is empty and the two full-frame passes were pure
+        // waste (8 Ball Pool's blue felt paid for them every frame); on a
+        // green one the felt box is a fraction of a windowed browser shot.
+        if (gx1 >= 0) {
+        const int dy0 = std::max(0, gy0 - 2), dy1 = std::min(h - 1, gy1 + 2);
+        const int dx0 = std::max(0, gx0 - 2), dx1 = std::min(w - 1, gx1 + 2);
         for (int it = 0; it < 2; ++it) {
             std::vector<uint8_t> nxt = surfD;
-            for (int y = 0; y < h; ++y)
-                for (int x = 0; x < w; ++x) {
+            for (int y = dy0; y <= dy1; ++y)
+                for (int x = dx0; x <= dx1; ++x) {
                     size_t i = static_cast<size_t>(y) * w + x;
                     if (surfD[i]) continue;
                     bool nb = false;
@@ -629,10 +659,11 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                 }
             surfD = std::move(nxt);
         }
+        }
         best = largestComponent(surfD, w, h, bestArea);
         if (bestArea < 100 || !plausibleTableRect(best, w, h)) {
             std::fill(surface.begin(), surface.end(), 0);
-            best = dominantSurfaceRect(img, surface, opt, &feltHue);
+            best = dominantSurfaceRect(img, surface, opt, &feltHue, &hc);
             usedFallback = true;
             if (!plausibleTableRect(best, w, h))
                 throw std::runtime_error(
@@ -718,8 +749,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             // reads v < 0.35).
             std::vector<uint8_t> surf2(n, 0);
             for (size_t i = 0; i < n; ++i) {
-                Hsv c = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1],
-                                 img.px[i * 3 + 2]);
+                const Hsv& c = hc[i];
                 double hd = std::fabs(c.h - med.h);
                 hd = std::min(hd, 360.0 - hd);
                 if (hd <= 25.0 && c.s >= std::max(0.10, med.s - 0.45) &&
@@ -828,8 +858,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             for (int x = static_cast<int>(field.x0);
                  x < static_cast<int>(field.x1); x += 3) {
                 size_t i = static_cast<size_t>(y) * w + x;
-                Hsv c = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1],
-                                 img.px[i * 3 + 2]);
+                const Hsv& c = hc[i];
                 // Sample the felt WINDOW, not the `surface` mask, whenever the
                 // median is known: the two paths can end up with different
                 // masks for the very same rect (a forced rect only adopts the
@@ -900,8 +929,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                 // (synth gray cloth). Felt shadows keep their chroma and stay
                 // surface. Pocket holes re-appear here too but the anchor
                 // exclusion drops them, exactly as on green felts.
-                const unsigned char* px = &img.px[i * 3];
-                Hsv cc = rgbToHsv(px[0], px[1], px[2]);
+                const Hsv& cc = hc[i];
                 if (cc.v < feltMedV - 0.12 && cc.s < 0.25) ballish[i] = 1;
             }
         }
@@ -920,7 +948,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             for (int x = static_cast<int>(field.x0); x < static_cast<int>(field.x1); ++x) {
                 size_t i = static_cast<size_t>(y) * w + x;
                 if (!ballish[i]) continue;
-                Hsv c = rgbToHsv(img.px[i * 3], img.px[i * 3 + 1], img.px[i * 3 + 2]);
+                const Hsv& c = hc[i];
                 if (c.s < 0.25 && c.v > 0.70) { white[i] = 1; ++whiteCnt; }
             }
         }

@@ -38,6 +38,7 @@
 #include "pool/physics.hpp"
 #include "pool/advice.hpp"
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <cmath>
 #include <cstdarg>
@@ -112,6 +113,14 @@ static int g_lockW = 0, g_lockH = 0, g_lockFail = 0;
 // page ABOUT the game) is the WRONG window: after several failures the
 // binding is released so the probe can pick the real game window.
 static int g_badFrames = 0;
+// Adaptive half-resolution detection: a 1080p window costs ~140 ms per
+// full-res detect (measured with `pool-trainer bench`), so the 12 fps analysis
+// loop can never keep up and the guides visibly lag. When the detect EMA says
+// full-res cannot sustain the loop, detection runs on a 2x2 box-downscaled
+// copy and the pixel results are scaled back; every consumer (guides, aim
+// preview, stick search) then keeps working in full-res coordinates.
+static bool g_halfDet = false;
+static double g_detEmaMs = 0.0;
 
 // Memory double buffer: the whole frame is composed off-screen and blitted
 // once per tick. Drawing straight onto the color-key layered window with
@@ -513,6 +522,59 @@ static void LOGF(const char* fmt, ...) {
 
 // ---- game discovery that works with ANY pool game ----
 // A fixed title (menu/ini) does a substring match; auto mode scores every
+// 2x2 box downscale. A box average (not point sampling) keeps thin aim lines
+// and ball edges visible at half resolution; point sampling aliases them away
+// and detection then loses the very features the gates look for.
+static pool::Image halfScale(const pool::Image& in) {
+    pool::Image out;
+    out.w = std::max(64, in.w / 2);
+    out.h = std::max(64, in.h / 2);
+    out.px.assign(static_cast<size_t>(out.w) * out.h * 3, 0);
+    for (int y = 0; y < out.h; ++y) {
+        for (int x = 0; x < out.w; ++x) {
+            const int sx = std::min(in.w - 1, x * 2);
+            const int sy = std::min(in.h - 1, y * 2);
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0, cnt = 0;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int px = sx + dx, py = sy + dy;
+                        if (px >= in.w || py >= in.h) continue;
+                        sum += in.px[(static_cast<size_t>(py) * in.w + px) * 3 + c];
+                        ++cnt;
+                    }
+                out.px[(static_cast<size_t>(y) * out.w + x) * 3 + c] =
+                    static_cast<unsigned char>(sum / cnt);
+            }
+        }
+    }
+    return out;
+}
+
+// Scale every PIXEL-space field of a detection result back to full-res so
+// downstream drawing/aim code never knows detection ran downscaled. Logical
+// coordinates are scale-free and stay untouched.
+static void scaleDetectPx(pool::DetectResult& d, double k) {
+    d.feltRect.x0 *= k;
+    d.feltRect.y0 *= k;
+    d.feltRect.x1 *= k;
+    d.feltRect.y1 *= k;
+    d.quadPx.tl.x *= k;
+    d.quadPx.tl.y *= k;
+    d.quadPx.tr.x *= k;
+    d.quadPx.tr.y *= k;
+    d.quadPx.br.x *= k;
+    d.quadPx.br.y *= k;
+    d.quadPx.bl.x *= k;
+    d.quadPx.bl.y *= k;
+    d.ballRPx *= k;
+    for (auto& b : d.balls) {
+        b.px.x *= k;
+        b.px.y *= k;
+        b.rPx *= k;
+    }
+}
+
 // visible window (pool/billiard/snooker keywords first) and capture-probes
 // candidates one at a time until a plausible table is found.
 static std::vector<std::wstring> g_scanTitles;
@@ -1688,21 +1750,43 @@ int main() {
                     dopt.feltTolS = g_args.feltTolS;
                     dopt.feltTolV = g_args.feltTolV;
                     dopt.stripLines = g_args.stripLines;
-                    if (g_args.ballR > 1) dopt.forceBallR = g_args.ballR;
+                    pool::Image work = cap;
+                    double ds = 1.0;
+                    if (g_halfDet) {
+                        work = halfScale(cap);
+                        ds = static_cast<double>(cap.w) /
+                             static_cast<double>(work.w);
+                    }
+                    if (g_args.ballR > 1) dopt.forceBallR = g_args.ballR / ds;
                     if (g_args.manualRect && g_args.rectX1 > g_args.rectX0 &&
                         g_args.rectY1 > g_args.rectY0) {
                         dopt.forceRect = pool::Rect{
-                            g_args.rectX0 * cap.w, g_args.rectY0 * cap.h,
-                            g_args.rectX1 * cap.w, g_args.rectY1 * cap.h};
+                            g_args.rectX0 * cap.w / ds, g_args.rectY0 * cap.h / ds,
+                            g_args.rectX1 * cap.w / ds, g_args.rectY1 * cap.h / ds};
                         g_lockValid = false;  // manual rect wins over the lock
                     } else if (g_lockValid) {
                         if (cap.w != g_lockW || cap.h != g_lockH) {
                             g_lockValid = false;  // window was resized
                         } else {
-                            dopt.forceRect = g_lockRect;  // boundary stays put
+                            dopt.forceRect = pool::Rect{
+                                g_lockRect.x0 / ds, g_lockRect.y0 / ds,
+                                g_lockRect.x1 / ds, g_lockRect.y1 / ds};
                         }
                     }
-                    pool::DetectResult det = pool::detectBalls(cap, dopt, g_tbl);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    pool::DetectResult det = pool::detectBalls(work, dopt, g_tbl);
+                    const double dms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() -
+                                           t0)
+                                           .count();
+                    g_detEmaMs = g_detEmaMs <= 0.0
+                                     ? dms
+                                     : 0.8 * g_detEmaMs + 0.2 * dms;
+                    if (!g_halfDet && g_detEmaMs > 45.0)
+                        g_halfDet = true;   // full-res cannot sustain the loop
+                    else if (g_halfDet && g_detEmaMs < 14.0)
+                        g_halfDet = false;  // headroom for full quality again
+                    if (ds != 1.0) scaleDetectPx(det, ds);
 
                     // Lock bookkeeping: adopt the first good felt, keep it,
                     // and only give up after 5 consecutive bad detections.
