@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "menu_ui.hpp"
+#include "attach_policy.hpp"
 #include <cwctype>
 #include <exception>
 #include <string>
@@ -697,6 +698,7 @@ static HWND findGameWindowAuto() {
 // sync/apply run once per frame so slider edits act immediately.
 static mui::Metrics g_m;
 static mui::State g_menu;
+static att::Policy g_attach;  // "only work once the game is found" state
 static std::vector<mui::Tab> g_tabs;
 // Float mirrors of every tunable, bound to the pure menu model. The two-way
 // copy against g_args lives in menu_ui.hpp (mui::syncTuning / mui::applyTuning)
@@ -1702,16 +1704,32 @@ int main() {
 
         if (!g_game || !IsWindow(g_game) || IsIconic(g_game)) {
             g_game = nullptr;
+            g_attach = att::Policy{};  // window died: forget the fail streak
             if (!g_args.window.empty()) {
                 g_game = findGameWindow(lower(g_args.window));
             } else if (frame % 2 == 0) {
                 g_game = findGameWindowAuto();  // one capture probe per tick
             }
+            if (g_game)  // the scan probe already said "pool table here"
+                g_attach.step(att::Signal{true, true, false});
+        }
+        // "Only work once the game is found": with no accepted window the
+        // layered overlay keeps its creation-origin position and its menu /
+        // HUD paint over whatever sits at (0,0) - a file explorer, say, which
+        // is exactly the bug report this rule came from. Hide it completely
+        // while scanning; the scan above keeps running every other tick.
+        static bool s_ovHidden = false;
+        if (!g_game && !s_ovHidden) {
+            ShowWindow(g_ov, SW_HIDE);
+            s_ovHidden = true;
+        } else if (g_game && s_ovHidden) {
+            ShowWindow(g_ov, SW_SHOWNOACTIVATE);
+            s_ovHidden = false;
         }
         // Compose the entire frame in memory, present once (no flicker).
         RECT orc{};
         HDC fdc = nullptr;
-        if (g_ov) {
+        if (g_ov && g_game) {
             GetClientRect(g_ov, &orc);
             fdc = beginFrame(orc);
         }
@@ -1743,6 +1761,7 @@ int main() {
                 // it — analysis hallucinated balls out of browser pixels
                 // and drew guides over GitHub. Pause while covered.
                 g_status = L"game window covered - click it to front";
+                g_attach.step(att::Signal{true, false, true});  // no evidence
                 if (!g_menu.open && !g_menuHidden) drawHud(fdc, orc);
             } else if (captureClient(game, cap)) {
                 try {
@@ -1805,6 +1824,16 @@ int main() {
                         double feltFrac =
                             (det.feltRect.w() * det.feltRect.h()) / capArea;
                         if (good && feltFrac < 0.30) good = false;
+                        // Feed the attach policy from the frame we already
+                        // paid for: ~3 s of "no table in sight" (game main
+                        // menu, full-screen ad) detaches, so the overlay
+                        // hides instead of parking stale guides.
+                        if (g_attach.step(att::Signal{true, good, false}) ==
+                            att::State::Scanning) {
+                            LOGF("[bind] no table for %d frames - detaching",
+                                 att::kFailStreak);
+                            g_game = nullptr;
+                        }
                         if (!good && ++g_badFrames >= 10) {
                             g_badFrames = 0;
                             if (g_game) {
@@ -2192,8 +2221,9 @@ int main() {
                 }
             }
         } else {
+            // No game: stay silent. Drawing here is what painted the menu
+            // over an unrelated window before the hide-on-scan existed.
             g_status = L"waiting for the game window...";
-            if (!g_menu.open && !g_menuHidden) drawHud(fdc, orc);
             if (frame % 60 == 0) {
                 char wbuf[512] = {};
                 WideCharToMultiByte(

@@ -221,7 +221,13 @@ Rect largestComponent(const std::vector<uint8_t>& mask, int w, int h,
 bool plausibleTableRect(const Rect& r, int w, int h) {
     if (r.w() <= 0 || r.h() <= 0) return false;
     double aspect = r.w() / r.h();
-    return r.w() * r.h() >= 0.06 * w * h && aspect >= 1.15 && aspect <= 2.8;
+    // Orientation-agnostic on purpose: phone-layout pool games rotate the
+    // table a quarter turn, so a portrait felt rect is a table too. The
+    // portrait gate in detectBalls() rotates such captures before any
+    // landscape assumption runs; near-square rects stay implausible.
+    const bool landscape = aspect >= 1.15 && aspect <= 2.8;
+    const bool portrait = aspect >= 1.0 / 2.8 && aspect <= 1.0 / 1.15;
+    return r.w() * r.h() >= 0.06 * w * h && (landscape || portrait);
 }
 
 // Fallback for non-green tables (game screenshots with dark/gray felt):
@@ -540,8 +546,49 @@ bool fitTrapezoid(const std::vector<uint8_t>& surface, int w, int h,
     return true;
 }
 
-DetectResult detectBalls(const Image& img, const DetectOptions& opt,
-                         const TableSpec& logical) {
+// 90deg clockwise rotation, used to analyse portrait-oriented tables with
+// the landscape pipeline (see the portrait gate in detectBallsImpl).
+static Image rotateCw90(const Image& src) {
+    Image dst;
+    dst.w = src.h;
+    dst.h = src.w;
+    dst.px.resize(static_cast<size_t>(dst.w) * dst.h * 3);
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            const size_t si = (static_cast<size_t>(y) * src.w + x) * 3;
+            const size_t di = (static_cast<size_t>(x) * dst.w +
+                               (src.h - 1 - y)) * 3;
+            dst.px[di] = src.px[si];
+            dst.px[di + 1] = src.px[si + 1];
+            dst.px[di + 2] = src.px[si + 2];
+        }
+    return dst;
+}
+
+// Map a result produced on rotateCw90(img) back into img's pixel space: a
+// rotated point (x2,y2) came from source point (y2, srcH-1-x2).
+static void unrotateCw90Result(DetectResult& r, int srcH) {
+    auto pt = [srcH](Vec2 p) { return Vec2{p.y, srcH - 1.0 - p.x}; };
+    r.feltRect = Rect{r.feltRect.y0, srcH - 1.0 - r.feltRect.x1,
+                      r.feltRect.y1, srcH - 1.0 - r.feltRect.x0};
+    r.quadPx.tl = pt(r.quadPx.tl);
+    r.quadPx.tr = pt(r.quadPx.tr);
+    r.quadPx.br = pt(r.quadPx.br);
+    r.quadPx.bl = pt(r.quadPx.bl);
+    for (auto& b : r.balls) b.px = pt(b.px);
+}
+
+// Portrait games ("8 Ball Billiards - Super Challenge" phone layout) draw
+// the table rotated a quarter turn, so the fitted felt rect is taller than
+// wide while every downstream assumption (2:1 logical field, geometry-
+// anchored ball radius, quad fit) is landscape. detectBalls() wraps this
+// landscape pipeline: when the fitted rect is portrait it rotates the
+// capture 90deg CW, analyses that and maps the result back. CW vs CCW only
+// differ by 180deg, and the rect-symmetric table physics cancels a 180deg
+// mismatch between analyse and draw, so one fixed direction suffices.
+static DetectResult detectBallsImpl(const Image& img, const DetectOptions& opt,
+                                    const TableSpec& logical,
+                                    bool portraitRetry) {
     if (img.empty()) throw std::runtime_error("empty image");
     const int w = img.w, h = img.h;
     const size_t n = static_cast<size_t>(w) * h;
@@ -670,6 +717,16 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                     "no table region found - crop the table area from the "
                     "screenshot and try again");
         }
+    }
+
+    // 2a-portrait: the rect is final here (green component or dominant-
+    // colour fallback). A portrait rect means the capture sits a quarter
+    // turn away from everything below - recurse once on the rotated image
+    // and map the result back into this pixel space.
+    if (portraitRetry && !manual && best.h() > best.w() * 1.15) {
+        DetectResult r = detectBallsImpl(rotateCw90(img), opt, logical, false);
+        unrotateCw90Result(r, h);
+        return r;
     }
 
     // 2b. Adaptive re-threshold for gradient felts: 8BP renders the felt
@@ -1944,6 +2001,11 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
 
     res.feltMedV = feltMedV;
     return res;
+}
+
+DetectResult detectBalls(const Image& img, const DetectOptions& opt,
+                         const TableSpec& logical) {
+    return detectBallsImpl(img, opt, logical, /*portraitRetry=*/true);
 }
 
 bool estimateAimDirPx(const Image& img, Vec2 cuePx, double ballRPx,

@@ -707,6 +707,48 @@ int main() {
         CHECK(eights == 1);  // only the scene's real 8-ball survives
     }
 
+    // Portrait tables: phone-layout pool games rotate the table a quarter
+    // turn. A CCW-rotated render must analyse exactly like the landscape
+    // original - same numbers, same logical spots, pixels mapped back.
+    {
+        SynthScene sc = randomScene(4);
+        const Image flat = renderSynth(sc, 4);
+        Image port;
+        port.w = flat.h;
+        port.h = flat.w;
+        port.px.assign(static_cast<size_t>(port.w) * port.h * 3, 0);
+        for (int y = 0; y < flat.h; ++y)
+            for (int x = 0; x < flat.w; ++x)
+                for (int c = 0; c < 3; ++c)
+                    port.px[(static_cast<size_t>(flat.w - 1 - x) * port.w +
+                             static_cast<size_t>(y)) * 3 + c] =
+                        flat.px[(static_cast<size_t>(y) * flat.w + x) * 3 + c];
+        const DetectResult fd = detectBalls(flat);
+        const DetectResult pd = detectBalls(port);
+        CHECK(pd.feltRect.h() > pd.feltRect.w());   // px space stays portrait
+        CHECK(fd.feltRect.w() > fd.feltRect.h());
+        if (pd.balls.size() != fd.balls.size()) {
+            std::printf("FAIL portrait: %d balls vs %d landscape\n",
+                        (int)pd.balls.size(), (int)fd.balls.size());
+            ++gFail;
+        }
+        for (const auto& d : fd.balls) {
+            const Vec2 want{d.px.y, flat.w - 1.0 - d.px.x};
+            bool ok = false;
+            for (const auto& q : pd.balls)
+                if (q.number == d.number && q.px.dist(want) < 3.0 &&
+                    q.logical.dist(d.logical) < 3.0)
+                    ok = true;
+            if (!ok) {
+                std::printf("FAIL portrait: ball %d lost in the quarter "
+                            "turn\n", d.number);
+                ++gFail;
+            }
+        }
+        std::printf("portrait round trip: %d balls match the landscape "
+                    "analysis\n", (int)pd.balls.size());
+    }
+
     if (gFail == 0) {
         std::printf("ALL VISION TESTS PASSED\n");
         return 0;

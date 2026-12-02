@@ -3,6 +3,7 @@
 // slider press/drag math, combo dropdown, panel drag, close button and the
 // tiny ini text round trip.
 #include "menu_ui.hpp"
+#include "attach_policy.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -478,6 +479,32 @@ int main() {
         s6.py = 5000;
         fitPanel(m6, s6, 900, 500);
         CHECK(s6.py >= 0 && s6.py + m6.titleH <= 500 + 1e-4);
+    }
+
+    // Attach policy: the overlay works only once a pool game is found, and
+    // lets go of a window that stops showing a table (main menu, full-screen
+    // ad) without flickering off during shot animations.
+    {
+        att::Policy p;
+        CHECK(p.step(att::Signal{true, false, false}) == att::State::Scanning);
+        CHECK(p.step(att::Signal{true, true, false}) == att::State::Attached);
+        // covered window = no evidence, streak untouched
+        for (int i = 0; i < att::kFailStreak; ++i)
+            CHECK(p.step(att::Signal{true, false, true}) ==
+                  att::State::Attached);
+        // one frame short of the streak keeps the attach...
+        for (int i = 0; i < att::kFailStreak - 1; ++i)
+            CHECK(p.step(att::Signal{true, false, false}) ==
+                  att::State::Attached);
+        CHECK(p.step(att::Signal{true, true, false}) == att::State::Attached);
+        // ...and the full streak detaches
+        for (int i = 0; i < att::kFailStreak - 1; ++i)
+            CHECK(p.step(att::Signal{true, false, false}) ==
+                  att::State::Attached);
+        CHECK(p.step(att::Signal{true, false, false}) == att::State::Scanning);
+        // a dead window detaches immediately
+        CHECK(p.step(att::Signal{true, true, false}) == att::State::Attached);
+        CHECK(p.step(att::Signal{false, false, false}) == att::State::Scanning);
     }
 
     if (gFail == 0) {
