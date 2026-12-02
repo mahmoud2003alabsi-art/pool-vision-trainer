@@ -1578,6 +1578,15 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
         double blackRatio = static_cast<double>(blackCnt) / total;
 
         if (blackRatio > 0.55) {
+            // A pocket hole is a black disc centred ON the felt edge line,
+            // while a real black ball keeps its centre a full ball radius away
+            // from the cushion. The anchor exclusion usually drops the holes,
+            // but with a shifted rect (a chat panel occluding part of the
+            // table moves the fitted rect, hence the anchors) the six holes
+            // leaked into the detection list as phantom "black 8" balls.
+            const double ex = std::min(b.cx - best.x0, best.x1 - b.cx);
+            const double ey = std::min(b.cy - best.y0, best.y1 - b.cy);
+            if (std::min(ex, ey) < 0.8 * ballR) continue;
             d.kind = "black"; d.color = "black"; d.number = 8;
         } else if ((d.whiteRatio > 0.80 || centerWhite > 0.72) &&
                    d.rimColored < 0.25) {

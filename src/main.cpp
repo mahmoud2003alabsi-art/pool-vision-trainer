@@ -480,6 +480,12 @@ int runPipeline(const Image& img, const TableSpec& table, const std::string& out
     std::vector<ShotAdvice> advices =
         adviseShots(tbl, balls, shots, cueIdx, std::max(1, top));
 
+    if (det.balls.empty() && det.feltRect.w() > 0) {
+        std::fprintf(stderr,
+                     "hint: table found but no balls - if the table aspect is "
+                     "not the standard 900x450 logical ratio, pass "
+                     "--table WxH (and --ballr N for unusual ball sizes)\n");
+    }
     std::cout << "\nshots found: " << shots.size() << " (top " << top << ")\n";
     for (int i = 0; i < static_cast<int>(shots.size()) && i < top; ++i) {
         const Shot& s = shots[i];

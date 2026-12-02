@@ -299,6 +299,115 @@ int main() {
         std::printf("felt colour matrix: 4 cloths x 2 seeds checked\n");
     }
 
+    // 4c. True perspective round trip: warp the rendered table through a
+    //     known trapezoid (top edge narrowed and tilted, like a phone photo
+    //     of a screen) and require the quad path to map every visible ball
+    //     back to its logical ground truth. Pool Club's "perspective" turned
+    //     out to be flat art, so without this the quad path would have no
+    //     permanent coverage on a genuinely perspective image.
+    {
+        SynthScene sc = randomScene(4);
+        const Image flat = renderSynth(sc, 4);
+        const double W = flat.w, H = flat.h;
+        const double tlx = 0.13 * W, tly = 0.05 * H, trx = 0.91 * W,
+                     tryy = 0.08 * H, blx = 0.01 * W, bly = 0.97 * H,
+                     brx = 0.99 * W, bry = 0.94 * H;
+        auto fwd = [&](double u, double v) {
+            const double tx = tlx + (trx - tlx) * u, ty = tly + (tryy - tly) * u;
+            const double bx = blx + (brx - blx) * u, by = bly + (bry - bly) * u;
+            return Vec2{tx + (bx - tx) * v, ty + (by - ty) * v};
+        };
+        Image warp;
+        warp.w = flat.w;
+        warp.h = flat.h;
+        warp.px.assign(static_cast<size_t>(warp.w) * warp.h * 3, 0);
+        for (int y = 0; y < warp.h; ++y)
+            for (int x = 0; x < warp.w; ++x) {
+                double u = 0.5, v = 0.5;
+                for (int it = 0; it < 6; ++it) {
+                    const Vec2 p = fwd(u, v);
+                    const double fx = p.x - x, fy = p.y - y;
+                    const double e = 1e-4;
+                    const Vec2 pu = fwd(u + e, v), pv = fwd(u, v + e);
+                    const double dxdu = (pu.x - p.x) / e, dxdv = (pv.x - p.x) / e;
+                    const double dydu = (pu.y - p.y) / e, dydv = (pv.y - p.y) / e;
+                    const double det = dxdu * dydv - dxdv * dydu;
+                    if (std::fabs(det) < 1e-9) break;
+                    const double du = (fx * dydv - fy * dxdv) / det;
+                    const double dv = (fy * dxdu - fx * dydu) / det;
+                    u = std::min(1.0, std::max(0.0, u - du));
+                    v = std::min(1.0, std::max(0.0, v - dv));
+                    if (std::fabs(du) + std::fabs(dv) < 1e-9) break;
+                }
+                if (u <= 0.002 || u >= 0.998 || v <= 0.002 || v >= 0.998) continue;
+                const int sx = static_cast<int>(u * (flat.w - 1));
+                const int sy = static_cast<int>(v * (flat.h - 1));
+                for (int c = 0; c < 3; ++c)
+                    warp.px[(static_cast<size_t>(y) * warp.w + x) * 3 + c] =
+                        flat.px[(static_cast<size_t>(sy) * flat.w + sx) * 3 + c];
+            }
+        DetectResult det;
+        bool threw = false;
+        try {
+            det = detectBalls(warp);
+        } catch (const std::exception& e) {
+            std::printf("FAIL persp warp: %s\n", e.what());
+            ++gFail;
+            threw = true;
+        }
+        if (!threw) {
+            CHECK(det.hasQuad);  // a real trapezoid must take the quad path
+            int gt = 0, matched = 0;
+            for (const auto& gb : sc.balls) {
+                if (camouflaged(gb, kGreenFelt)) continue;
+                ++gt;
+                double best = 1e30;
+                const Detection* bd = nullptr;
+                for (const auto& d : det.balls) {
+                    const double dd = d.logical.dist(gb.pos);
+                    if (dd < best) { best = dd; bd = &d; }
+                }
+                if (bd && best < det.table.ballR * 1.5 && bd->number == gb.number)
+                    ++matched;
+            }
+            if (gt > 0 && matched < gt * 3 / 4) {
+                std::printf("FAIL persp warp: only %d/%d visible balls back in "
+                            "logical space\n", matched, gt);
+                ++gFail;
+            }
+            std::printf("perspective warp: %d/%d visible balls round-tripped, "
+                        "quad=%d\n", matched, gt, det.hasQuad ? 1 : 0);
+        }
+    }
+
+    // 4d. Non-standard logical ratio: a 1600x900 table recovers its balls
+    //     when the matching TableSpec is supplied (analyze prints a --table
+    //     hint when the default 900x450 spec meets an unusual aspect).
+    {
+        SynthScene sc = randomScene(4);
+        sc.table = TableSpec::make(1600, 900);
+        for (auto& b : sc.balls)
+            b.pos = Vec2{std::min(1580.0, b.pos.x * 2.0),
+                         std::min(880.0, b.pos.y * 2.0)};
+        const Image img = renderSynth(sc, 4);
+        const DetectResult det = detectBalls(img, {}, sc.table);
+        int want = 0, got = 0;
+        for (const auto& gb : sc.balls) {
+            if (camouflaged(gb, kGreenFelt)) continue;
+            ++want;
+            for (const auto& d : det.balls)
+                if (d.number == gb.number && d.logical.dist(gb.pos) < 30.0) {
+                    ++got;
+                    break;
+                }
+        }
+        CHECK(want >= 3);
+        if (got < want) {
+            std::printf("FAIL big table: %d/%d visible balls\n", got, want);
+            ++gFail;
+        }
+    }
+
     // 5. ballColorRGB documents the classifier's colour expectations.
     {
         Rgb y = ballColorRGB("yellow"), b = ballColorRGB("blue");

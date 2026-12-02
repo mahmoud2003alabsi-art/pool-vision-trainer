@@ -4,6 +4,7 @@
 // regression so the rectangle path stays intact.
 #include "pool/vision.hpp"
 #include "pool/solver.hpp"
+#include "pool/synth.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -678,6 +679,32 @@ int main() {
             o2.forceRect = {-1e9, -1e9, 1e9, 1e9};
             CHECK(safeDetect(img, o2) != "");
         }
+    }
+
+    // Pocket-hole fragments must never classify as a black 8: with a shifted
+    // felt rect (partial occlusion moves the fit, hence the pocket anchors)
+    // the six dark holes used to leak into the detection list. A black disc
+    // whose centre sits on the felt edge line is a hole, not a ball.
+    {
+        SynthScene sc = randomScene(4);
+        Image img = renderSynth(sc, 4);
+        const int hx = static_cast<int>(img.w * 0.55);
+        const int hy = 22;  // centre just inside the top felt edge line
+        for (int y = hy - 12; y <= hy + 12; ++y)
+            for (int x = hx - 12; x <= hx + 12; ++x) {
+                if ((x - hx) * (x - hx) + (y - hy) * (y - hy) <= 144 &&
+                    x > 0 && y > 0 && x < img.w && y < img.h)
+                    img.set(x, y, 14, 14, 17);
+            }
+        const DetectResult det = detectBalls(img);
+        int eights = 0, phantom = 0;
+        for (const auto& d : det.balls) {
+            if (d.number != 8) continue;
+            ++eights;
+            if (std::hypot(d.px.x - hx, d.px.y - hy) < 20) ++phantom;
+        }
+        CHECK(phantom == 0);
+        CHECK(eights == 1);  // only the scene's real 8-ball survives
     }
 
     if (gFail == 0) {
