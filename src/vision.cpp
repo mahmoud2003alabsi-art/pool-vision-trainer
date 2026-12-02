@@ -230,6 +230,129 @@ bool plausibleTableRect(const Rect& r, int w, int h) {
     return r.w() * r.h() >= 0.06 * w * h && (landscape || portrait);
 }
 
+// A game's page background is often the same hue family as its felt (both
+// read "table green"), and the anti-aliased felt/rail/background edges leave
+// 1-2 px in-hue bridges that the step-2 dilation widens into ONE component
+// spanning the whole window - which is not a table (measured on a real
+// portrait game capture: felt 309 kpx + background ring 299 kpx merged).
+// Erode once to cut the bridges, then prefer the largest component that
+// does NOT touch the image border: a page background always does, a table
+// sits inside the frame. Border-touching tables (full-bleed crops) still
+// win when no interior candidate is plausible, and when nothing is
+// plausible the old largest-component rule applies so callers see the same
+// "no table region" error as before.
+Rect tableComponent(const std::vector<uint8_t>& mask, int w, int h,
+                    long& areaOut) {
+    // Eight erosion passes on the dilated mask: real games surround the
+    // table with an in-hue glow halo (measured 8-10 px, 14 after dilation)
+    // that bridges felt and page background; only an opening deeper than
+    // the bridge separates them. Felt fragments split by white aim lines
+    // are reunited below by rect union, so connectivity across the line is
+    // NOT needed once fragments merge by rect.
+    std::vector<uint8_t> er = mask;
+    for (int pass = 0; pass < 8; ++pass) {
+        std::vector<uint8_t> nxt(er.size(), 0);
+        for (int y = 1; y < h - 1; ++y)
+            for (int x = 1; x < w - 1; ++x) {
+                const size_t i = static_cast<size_t>(y) * w + x;
+                if (!er[i]) continue;
+                bool all = true;
+                for (int dy = -1; dy <= 1 && all; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        if (!er[i + static_cast<size_t>(dy) * w + dx])
+                            all = false;
+                if (all) nxt[i] = 1;
+            }
+        er = std::move(nxt);
+    }
+    std::vector<uint8_t> visited(er.size(), 0);
+    struct Comp { Rect r; long a; bool border; };
+    std::vector<Comp> comps;
+    for (size_t i = 0; i < er.size(); ++i) {
+        if (!er[i] || visited[i]) continue;
+        Comp c{{0, 0, 0, 0}, 0, false};
+        floodFill(er, w, h, static_cast<int>(i % w), static_cast<int>(i / w),
+                  visited, c.r, c.a);
+        // Border proximity on the eroded mask lies: a 14 px same-hue page
+        // border recedes past any fixed margin. Ask the ORIGINAL mask
+        // instead - does it put pixels on an image edge inside this
+        // component's span? A page background always does; a table (or a
+        // full-bleed crop of one) is the only other thing that can.
+        const int x0 = static_cast<int>(std::max(0.0, c.r.x0 - 4));
+        const int x1 = static_cast<int>(std::min(double(w - 1), c.r.x1 + 4));
+        const int y0 = static_cast<int>(std::max(0.0, c.r.y0 - 4));
+        const int y1 = static_cast<int>(std::min(double(h - 1), c.r.y1 + 4));
+        // This component's own pixels (eroded, so up to 24 px deep) reaching
+        // an image edge inside its span: a page background does, a table
+        // does not - unless the crop is full-bleed, which IS the border
+        // tier and still returns the table when nothing interior exists.
+        auto own = [&](int x, int y) {
+            return er[static_cast<size_t>(y) * w + x] &&
+                   x >= c.r.x0 - 4 && x <= c.r.x1 + 4 &&
+                   y >= c.r.y0 - 4 && y <= c.r.y1 + 4;
+        };
+        bool edge = false;
+        for (int x = x0; x <= x1 && !edge; ++x) {
+            if (!mask[static_cast<size_t>(x)] &&
+                !mask[static_cast<size_t>(h - 1) * w + x])
+                continue;
+            for (int d = 0; d < 24 && !edge; ++d) {
+                if (mask[static_cast<size_t>(x)] && own(x, d)) edge = true;
+                if (mask[static_cast<size_t>(h - 1) * w + x] &&
+                    own(x, h - 1 - d))
+                    edge = true;
+            }
+        }
+        for (int y = y0; y <= y1 && !edge; ++y) {
+            if (!mask[static_cast<size_t>(y) * w] &&
+                !mask[static_cast<size_t>(y) * w + w - 1])
+                continue;
+            for (int d = 0; d < 24 && !edge; ++d) {
+                if (mask[static_cast<size_t>(y) * w] && own(d, y)) edge = true;
+                if (mask[static_cast<size_t>(y) * w + w - 1] &&
+                    own(w - 1 - d, y))
+                    edge = true;
+            }
+        }
+        c.border = edge;
+        comps.push_back(c);
+    }
+    // Union of the substantial components of one tier: a page background
+    // always touches the border, a table sits inside the frame, so the
+    // interior tier is the table even when the background is bigger.
+    auto tier = [&](bool wantBorder) -> Rect {
+        long maxA = 0, kept = 0;
+        Rect u{1e9, 1e9, -1e9, -1e9};
+        for (const auto& c : comps)
+            if (c.border == wantBorder && c.a > maxA) maxA = c.a;
+        if (maxA <= 0) return Rect{0, 0, 0, 0};
+        for (const auto& c : comps) {
+            if (c.border != wantBorder || c.a < 100) continue;
+            if (c.a * 4 < maxA) continue;  // icons / ad thumbnails / slots
+            kept += c.a;
+            if (c.r.x0 < u.x0) u.x0 = c.r.x0;
+            if (c.r.y0 < u.y0) u.y0 = c.r.y0;
+            if (c.r.x1 > u.x1) u.x1 = c.r.x1;
+            if (c.r.y1 > u.y1) u.y1 = c.r.y1;
+        }
+        // Eight erosion passes shrank every component by eight pixels;
+        // put them back so the rect keeps the semantics callers (ball
+        // radius, logical mapping, pinned fixtures) were built against.
+        u.x0 = std::max(0.0, u.x0 - 8);
+        u.y0 = std::max(0.0, u.y0 - 8);
+        u.x1 = std::min(static_cast<double>(w), u.x1 + 8);
+        u.y1 = std::min(static_cast<double>(h), u.y1 + 8);
+        if (!plausibleTableRect(u, w, h)) return Rect{0, 0, 0, 0};
+        areaOut = kept;
+        return u;
+    };
+    Rect interior = tier(false);
+    if (interior.w() > 0) return interior;
+    Rect border = tier(true);
+    if (border.w() > 0) return border;
+    return largestComponent(mask, w, h, areaOut);
+}
+
 // Fallback for non-green tables (game screenshots with dark/gray felt):
 // quantize RGB, take the dominant surface color, mask everything within a
 // small tolerance and return the largest component's rect.
@@ -337,7 +460,7 @@ Rect dominantSurfaceRect(const Image& img, std::vector<uint8_t>& surface,
     }
     if (dhOut) *dhOut = dh;
     long area = 0;
-    return largestComponent(surface, w, h, area);
+    return tableComponent(surface, w, h, area);
 }
 
 // Largest inscribed disc of a ballish region around `box` (chamfer 3-4
@@ -707,7 +830,7 @@ static DetectResult detectBallsImpl(const Image& img, const DetectOptions& opt,
             surfD = std::move(nxt);
         }
         }
-        best = largestComponent(surfD, w, h, bestArea);
+        best = tableComponent(surfD, w, h, bestArea);
         if (bestArea < 100 || !plausibleTableRect(best, w, h)) {
             std::fill(surface.begin(), surface.end(), 0);
             best = dominantSurfaceRect(img, surface, opt, &feltHue, &hc);

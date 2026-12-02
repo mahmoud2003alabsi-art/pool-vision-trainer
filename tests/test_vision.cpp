@@ -749,6 +749,59 @@ int main() {
                     "analysis\n", (int)pd.balls.size());
     }
 
+    // Same-hue page background + anti-alias bridges: a real portrait game
+    // painted its surround in the felt's hue family and the 1-2 px felt/
+    // rail/background anti-aliasing pixels bridged felt and background into
+    // one component spanning the whole window (30 detected "balls", most of
+    // them ads). Erosion must cut the bridges and the interior tier must
+    // pick the table, not the border-touching background.
+    {
+        SynthScene sc = randomScene(4);
+        Image img = renderSynth(sc, 4);
+        for (int y = 0; y < img.h; ++y)
+            for (int x = 0; x < img.w; ++x) {
+                if (x < 8 || y < 8 || x >= img.w - 8 || y >= img.h - 8)
+                    img.set(x, y, 6, 60, 40);  // same-hue page background
+            }
+        for (int y = 0; y < img.h / 2; ++y)  // 10 px halo bridge: anti-
+            for (int x = img.w / 2 - 5; x < img.w / 2 + 5; ++x)  // alias +
+                img.set(x, y, 20, 95, 75);  // glow halo, 14 px post-dilation
+        const DetectResult det = detectBalls(img);
+        if (det.feltRect.x0 <= 4 || det.feltRect.y0 <= 4 ||
+            det.feltRect.x1 >= img.w - 5 || det.feltRect.y1 >= img.h - 5) {
+            std::printf("FAIL same-hue bg: felt rect (%.0f,%.0f)-(%.0f,%.0f) "
+                        "escaped to the page\n", det.feltRect.x0,
+                        det.feltRect.y0, det.feltRect.x1, det.feltRect.y1);
+            ++gFail;
+        }
+        auto cam = [](const SceneBall& gb) {
+            const Rgb bc = ballColorRGB(gb.color);
+            const Hsv hb = rgbToHsv(bc.r, bc.g, bc.b);
+            const Hsv hf = rgbToHsv(34, 138, 84);
+            if (hb.s < 0.25 || hf.s < 0.25) return false;
+            const double dh = std::fabs(hb.h - hf.h);
+            return std::min(dh, 360.0 - dh) < 25.0;
+        };
+        int gt = 0, matched = 0;
+        for (const auto& gb : sc.balls) {
+            if (cam(gb)) continue;
+            ++gt;
+            for (const auto& d : det.balls)
+                if (d.number == gb.number &&
+                    d.logical.dist(gb.pos) < det.table.ballR * 1.5) {
+                    ++matched;
+                    break;
+                }
+        }
+        if (matched < gt) {
+            std::printf("FAIL same-hue bg: %d/%d balls under the bridged "
+                        "mask\n", matched, gt);
+            ++gFail;
+        }
+        std::printf("same-hue background: %d/%d balls, felt stays inside\n",
+                    matched, gt);
+    }
+
     if (gFail == 0) {
         std::printf("ALL VISION TESTS PASSED\n");
         return 0;
