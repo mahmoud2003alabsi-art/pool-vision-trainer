@@ -21,10 +21,10 @@ double slidingDecel(double muSliding) {
 
 double caromAngleDeg(double cutDeg) {
     // theta = atan( sin(phi)cos(phi) / (sin^2(phi) + 2/5) )
-    double phi = clampd(cutDeg, 0.0, 90.0) * 3.14159265358979323846 / 180.0;
+    double phi = clampd(cutDeg, 0.0, 90.0) * kPi / 180.0;
     double s = std::sin(phi), c = std::cos(phi);
     return std::atan((s * c) / (s * s + 0.4)) * 180.0 /
-           3.14159265358979323846;
+           kPi;
 }
 
 double stunCaromAngleDeg(double cutDeg) {
@@ -48,7 +48,7 @@ Vec2 cueDepartureDir(const Vec2& cueDir, const Vec2& lineOfCenters) {
 double aimToleranceDeg(double targetUnits, double distanceUnits) {
     if (targetUnits <= 0 || distanceUnits <= 0) return 0;
     return std::atan(targetUnits / distanceUnits) * 180.0 /
-           3.14159265358979323846;
+           kPi;
 }
 
 namespace {
@@ -98,7 +98,7 @@ double shotSuccessProbability(const TableSpec& t,
                                             : PhysicsParams{}.maxShotSpeed;
     for (int k = 0; k < total; ++k) {
         Sample s = perturb(power, spinF, spinS, nm, p, rng);
-        double rad = s.aimDeg * 3.14159265358979323846 / 180.0;
+        double rad = s.aimDeg * kPi / 180.0;
         Vec2 d{dir.x * std::cos(rad) - dir.y * std::sin(rad),
                dir.x * std::sin(rad) + dir.y * std::cos(rad)};
         SimResult r = simulate(t, balls, d * (maxSpeed * s.power),

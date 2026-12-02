@@ -54,7 +54,7 @@ jobs:
       - name: Simulate (manual aim, negative degrees)
         run: >
           ./build/pool-trainer simulate artifacts/table.png --out artifacts/sim3
-          --dir -950
+          --dir -35
 
       - name: Simulate (solver shot 2 on a resized table)
         run: >
@@ -119,6 +119,10 @@ jobs:
           check 1 "rect outside image" ./build/pool-trainer tune "$T" --rect 9000,9000,9100,9100
           check 1 "felt outside image" ./build/pool-trainer analyze "$T" --felt -9000,-9000,-8000,-8000
           check 1 "missing image"      ./build/pool-trainer analyze does-not-exist.png
+          # -950 was the old "unset" sentinel; taken as an angle it is 130
+          # degrees, so simulate used to answer confidently for an aim the user
+          # never asked for.
+          check 2 "--dir out of range" ./build/pool-trainer simulate "$T" --dir -950
           check 2 "missing command arg" ./build/pool-trainer analyze
           exit $fail
 
@@ -167,8 +171,17 @@ jobs:
           ./build-asan/pool-trainer demo --out asan-artifacts
           ./build-asan/pool-trainer analyze asan-artifacts/table.png \
             --out asan-artifacts/roundtrip
+          # --top 8 walks every arrow colour: shotColor() indexed a 3-entry
+          # palette with `i & 3`, so rank 3 read past its end (UBSan caught it
+          # here; the default --top 3 never reaches index 3).
+          ./build-asan/pool-trainer analyze asan-artifacts/table.png \
+            --out asan-artifacts/roundtrip8 --top 8
           ./build-asan/pool-trainer simulate asan-artifacts/table.png \
             --out asan-artifacts/sim --power 0.7 --contact 0,-0.4
+          # A manual aim takes the firstBallOnRay() branch (target read off the
+          # line) instead of the solver/guideline one.
+          ./build-asan/pool-trainer simulate asan-artifacts/table.png \
+            --out asan-artifacts/sim-dir --dir 25
           ./build-asan/pool-trainer tune asan-artifacts/table.png \
             --out asan-artifacts/tune --save --ballr 12
           # Hostile inputs must produce a clean error (exit 1), never a signal.

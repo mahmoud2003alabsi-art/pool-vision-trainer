@@ -79,4 +79,18 @@ private:
 // Enumerate rail sequences (no consecutive repeats) up to maxRails.
 std::vector<std::vector<int>> railSequences(int maxRails);
 
+// Index of the first ball a ray from `origin` along `dir` would contact, or -1
+// when it hits nothing. `skipIdx` (normally the cue ball) is excluded and also
+// supplies the moving ball's radius, so contact is tested against the SUM of the
+// two radii - exactly the condition under which the mover would actually touch
+// it. Rays are infinite: a ball behind the origin is never returned, and a
+// grazing ray counts when it passes within the combined radius.
+//
+// Used to answer "which ball is the player aiming at?" when the direction comes
+// from the game's own guideline or from a manual angle instead of from a solved
+// shot; without it the auto-power search had no target and reported the lowest
+// power that pots ANY ball along the line.
+int firstBallOnRay(const std::vector<Ball>& balls, const Vec2& origin,
+                   const Vec2& dir, int skipIdx = -1);
+
 }  // namespace pool

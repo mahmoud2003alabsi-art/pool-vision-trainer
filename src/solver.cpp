@@ -69,10 +69,20 @@ bool Solver::unfoldPath(const Vec2& from, const std::vector<Vec2>& imgs,
 
 bool Solver::pathClear(const Vec2& a, const Vec2& b, int ignoreA,
                        int ignoreB) const {
-    double clearance = 2.0 * t_.ballR * opt_.clearance;
+    // Contact happens at the SUM of the two radii. The old code used the table's
+    // ball radius for both, so any ball carrying its own radius (a per-detection
+    // estimate, or a game that renders the cue ball larger) was tested with the
+    // wrong clearance - and a path that really was blocked read as clear.
+    const bool moverOk =
+        ignoreA >= 0 && ignoreA < static_cast<int>(balls_.size());
+    const double moverR = moverOk && balls_[ignoreA].r > 0 ? balls_[ignoreA].r
+                                                           : t_.ballR;
     for (int i = 0; i < static_cast<int>(balls_.size()); ++i) {
         if (i == ignoreA || i == ignoreB || i == cueIdx_) continue;
-        if (segHitsCircle(a, b, balls_[i].pos, clearance)) return false;
+        const double r = balls_[i].r > 0 ? balls_[i].r : t_.ballR;
+        if (segHitsCircle(a, b, balls_[i].pos,
+                          opt_.clearance * (moverR + r)))
+            return false;
     }
     return true;
 }
@@ -303,6 +313,40 @@ std::vector<Shot> Solver::allShots() const {
         return a.confidence > b.confidence;
     });
     return out;
+}
+
+int firstBallOnRay(const std::vector<Ball>& balls, const Vec2& origin,
+                   const Vec2& dir, int skipIdx) {
+    if (balls.empty()) return -1;
+    Vec2 d = dir.norm();
+    // norm() maps a degenerate vector to (0,0); the negated comparison also
+    // catches NaN, so neither a zero nor a poisoned direction can divide by 0.
+    if (!(d.len2() > 0.5)) d = Vec2{1, 0};
+    const bool skipOk = skipIdx >= 0 && skipIdx < static_cast<int>(balls.size());
+    const double moverR = skipOk ? std::max(0.0, balls[skipIdx].r) : 0.0;
+    int best = -1;
+    double bestHit = 0;
+    for (int i = 0; i < static_cast<int>(balls.size()); ++i) {
+        if (i == skipIdx) continue;
+        const double r = std::max(0.0, balls[i].r) + moverR;
+        if (r <= 0) continue;
+        Vec2 rel = balls[i].pos - origin;
+        double t = rel.dot(d);            // along the ray
+        double perp = std::fabs(rel.cross(d));  // distance from the ray
+        if (perp > r) continue;           // passes wide of it
+        // A ball behind the origin counts only when the origin already sits
+        // inside it (frozen balls); otherwise the ray travels away from it.
+        if (t < 0 && rel.len2() > r * r) continue;
+        // Entry point along the ray, clamped to 0 for a ball already overlapping
+        // the origin: that contact is happening now, so it is the nearest one.
+        double hit = t - std::sqrt(std::max(0.0, r * r - perp * perp));
+        if (hit < 0) hit = 0;
+        if (best < 0 || hit < bestHit) {
+            best = i;
+            bestHit = hit;
+        }
+    }
+    return best;
 }
 
 }  // namespace pool

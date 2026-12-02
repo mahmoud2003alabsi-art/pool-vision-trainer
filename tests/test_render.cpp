@@ -219,7 +219,7 @@ int main() {
         Image img = blank(60, 60);
         drawCircle(img, {30, 30}, 10.0, white, 2, true);
         long filled = litCount(img);
-        CHECK_NEAR(static_cast<double>(filled), 3.14159265 * 100.0, 25.0);
+        CHECK_NEAR(static_cast<double>(filled), kPi * 100.0, 25.0);
         CHECK(at(img, 30, 30));
         CHECK(!at(img, 30, 15));  // outside the disc
 

@@ -897,8 +897,32 @@ static void textR(HDC dc, const mui::Rect& r, const wchar_t* t, COLORREF c,
     DrawTextW(dc, t, -1, &rc, flags);
 }
 
+// UTF-8 -> wide, always NUL-terminated and never past either buffer.
+//
+// The old one-liner passed the DESTINATION capacity to MultiByteToWideChar with
+// a null-terminated source: for any label longer than the buffer the call fails
+// and leaves `buf` completely untouched, and every caller here draws straight
+// out of a stack array (wlabel[160], wtmp[96], wname[64]) - uninitialized memory
+// on screen with no NUL for DrawTextW to stop at. A long window title in the
+// GAME combo or a long status line was enough to trigger it.
 static wchar_t* widen(const char* s, wchar_t* buf, int cap) {
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, buf, cap);
+    if (cap <= 0) return buf;
+    buf[0] = 0;
+    if (!s) return buf;
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (need <= 0) return buf;  // invalid UTF-8: stay empty rather than guess
+    if (need <= cap) {
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, buf, cap);
+        buf[need - 1] = 0;  // need counts the terminator
+        return buf;
+    }
+    // Too long for buf: convert the whole string, then keep the prefix that
+    // fits. (Asking MultiByteToWideChar for only cap-1 SOURCE bytes would read
+    // past the end of a short string literal instead.)
+    std::wstring w(static_cast<size_t>(need), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], need) <= 0) return buf;
+    for (int i = 0; i < cap - 1; ++i) buf[i] = w[static_cast<size_t>(i)];
+    buf[cap - 1] = 0;
     return buf;
 }
 
@@ -1024,6 +1048,19 @@ void fillKey(HDC dc, const RECT& rc) {
     HBRUSH bg = CreateSolidBrush(kKey);
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
+}
+
+// Fit the settings panel to the overlay's current client size (see
+// mui::fitPanel). Called once per frame, before the mouse hit-testing and the
+// drawing, so both work with the same rect.
+static void fitMenuToWindow() {
+    if (!g_ov || g_tabs.empty()) return;
+    RECT rc{};
+    if (!GetClientRect(g_ov, &rc)) return;
+    const size_t ti = static_cast<size_t>(g_menu.activeTab);
+    const mui::Tab* t = ti < g_tabs.size() ? &g_tabs[ti] : nullptr;
+    mui::fitPanel(g_m, g_menu, static_cast<float>(rc.right - rc.left),
+                  static_cast<float>(rc.bottom - rc.top), t);
 }
 
 void clearOverlay() {
@@ -1432,6 +1469,9 @@ int main() {
             // drag with the stale g_args value and applyMenuToArgs() then wrote
             // that stale value back — which is why no slider in the panel ever
             // moved anything. Hotkeys below still show up one frame later.
+            // Before the mouse is read: a panel that has been clamped into the
+            // window is the one the hit test and the drawing will use.
+            fitMenuToWindow();
             syncMenuFromArgs();
             bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             POINT mp{};
@@ -1750,8 +1790,18 @@ int main() {
                                             det.quadPx, p, det.table.w,
                                             det.table.h);
                                     pool::Rect fr = det.feltRect;
-                                    fr.x0 += 2; fr.y0 += 2;
-                                    fr.x1 -= 2; fr.y1 -= 2;
+                                    // Same guard as the trainer: a felt rect a
+                                    // few pixels wide would be emptied by the
+                                    // shrink and divide by zero below.
+                                    if (fr.w() > 4 && fr.h() > 4) {
+                                        fr.x0 += 2; fr.y0 += 2;
+                                        fr.x1 -= 2; fr.y1 -= 2;
+                                    }
+                                    if (!(fr.w() > 0) || !(fr.h() > 0))
+                                        fr = pool::Rect{
+                                            0, 0,
+                                            static_cast<double>(cap.w),
+                                            static_cast<double>(cap.h)};
                                     return pool::Vec2{
                                         (p.x - fr.x0) / fr.w() * det.table.w,
                                         (p.y - fr.y0) / fr.h() * det.table.h};
@@ -1760,8 +1810,17 @@ int main() {
                             }
                             dirL = dirL.len() > 1e-12 ? dirL.norm()
                                                       : pool::Vec2{1, 0};
-                            double power = pool::minPotPower(det.table, balls,
-                                                             dirL, 0, 0);
+                            // The aim line came from the player (guideline or
+                            // cue stick), so the target has to be read off the
+                            // line: minPotPower() without a target returns the
+                            // lowest power that pots ANY ball, which quoted a
+                            // power for a ball the player is not shooting at.
+                            const int aimIdx = pool::firstBallOnRay(
+                                balls, balls[cueIdx].pos, dirL, cueIdx);
+                            const int aimTarget =
+                                aimIdx >= 0 ? balls[aimIdx].id : -1;
+                            double power = pool::minPotPower(
+                                det.table, balls, dirL, 0, 0, aimTarget);
                             if (power < 0) power = 1.0;
                             pool::SimResult sim = pool::simulate(
                                 det.table, balls,
@@ -1775,7 +1834,7 @@ int main() {
                                 LOGF("[aim] deg=%.0f power=%.2f potted=%d "
                                      "scratch=%d",
                                      std::atan2(dirL.y, dirL.x) * 180.0 /
-                                         3.14159265358979323846,
+                                         pool::kPi,
                                      power, static_cast<int>(sim.potted.size()),
                                      sim.cueScratch ? 1 : 0);
                         }
@@ -1938,7 +1997,7 @@ int main() {
                         if (stick.found)
                             _snwprintf(aimTxt, 15, L"aim=%.0f\x00B0",
                                        std::atan2(stick.dir.y, stick.dir.x) *
-                                               180.0 / 3.14159265358979323846);
+                                               180.0 / pool::kPi);
                         else
                             _snwprintf(aimTxt, 15, L"aim=--");
                         aimTxt[15] = 0;

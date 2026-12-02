@@ -70,7 +70,7 @@ Vec2 reflectPoint(const Vec2& p, const Vec2& lp, const Vec2& ld) {
 double degBetween(const Vec2& u, const Vec2& v) {
     Vec2 un = u.norm(), vn = v.norm();
     double c = clampd(un.dot(vn), -1.0, 1.0);
-    return std::acos(c) * 180.0 / 3.14159265358979323846;
+    return std::acos(c) * 180.0 / kPi;
 }
 
 double clamp01(double v) { return clampd(v, 0.0, 1.0); }

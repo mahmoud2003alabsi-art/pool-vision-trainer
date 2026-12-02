@@ -2,7 +2,10 @@
 # document. Declaring 3.14 while using a 3.20 feature meant an older CMake failed
 # at test time with a confusing error instead of at configure time.
 cmake_minimum_required(VERSION 3.20)
-project(pool_vision_trainer CXX)
+# VERSION is the single source of truth for the reported version: it is passed
+# to pool-trainer (and to its end-to-end test) as PV_VERSION, so `version`, the
+# "version" field in every JSON report and a release tag cannot disagree.
+project(pool_vision_trainer VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,7 +45,12 @@ target_include_directories(poolvision PUBLIC include third_party third_party/stb
 target_link_libraries(poolvision PUBLIC poolcore)
 
 add_executable(pool-trainer src/main.cpp)
+# `overlay` is on the include path for menu_ui.hpp, the platform-free settings /
+# pool-overlay.ini half of the Windows overlay that `tune --save` writes.
+target_include_directories(pool-trainer PRIVATE overlay)
 target_link_libraries(pool-trainer PRIVATE poolvision)
+target_compile_definitions(pool-trainer PRIVATE
+  "PV_VERSION=\"${PROJECT_VERSION}\"")
 
 add_executable(pool_tests tests/test_solver.cpp)
 target_link_libraries(pool_tests PRIVATE poolcore)
@@ -128,3 +136,15 @@ target_link_libraries(pool_tests_fixtures PRIVATE poolvision)
 target_compile_definitions(pool_tests_fixtures PRIVATE
   "PV_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
 add_test(NAME fixture_tests COMMAND pool_tests_fixtures)
+
+# CLI end-to-end. src/main.cpp is linked into the test itself (PV_NO_MAIN hands
+# main() over to the test) so demo / analyze / tune --save / simulate can be
+# driven in-process and their OUTPUT FILES inspected: the version field in the
+# JSON, the HUD line that used to throw std::out_of_range, and the
+# pool-overlay.ini that must still parse with the overlay's own reader.
+add_executable(pool_tests_main tests/test_main.cpp src/main.cpp)
+target_include_directories(pool_tests_main PRIVATE overlay)
+target_link_libraries(pool_tests_main PRIVATE poolvision)
+target_compile_definitions(pool_tests_main PRIVATE PV_NO_MAIN
+  "PV_VERSION=\"${PROJECT_VERSION}\"")
+add_test(NAME main_tests COMMAND pool_tests_main)

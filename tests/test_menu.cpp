@@ -397,6 +397,89 @@ int main() {
         CHECK_NEAR(ok.tableW, 1000, 1e-9);
     }
 
+    // 15. The settings panel stays inside the overlay window. The overlay is
+    // resized to match the game window (SetWindowPos), which can be much
+    // narrower than the panel's 640px default, and nothing clamped px/py or the
+    // width: the tab column and the close button ended up off-screen, so the
+    // menu could be opened but neither used nor closed.
+    {
+        std::vector<Tab> tabs = buildTabs();
+        const Tab& t = tabs[0];
+
+        // A window bigger than the panel changes nothing.
+        Metrics m;
+        State s;  // px=16, py=36, w=640
+        fitPanel(m, s, 1920, 1080, &t);
+        CHECK_NEAR(m.w, 640, 1e-4);
+        CHECK_NEAR(s.px, 16, 1e-4);
+        CHECK_NEAR(s.py, 36, 1e-4);
+
+        // Narrow window, panel dragged mostly off-screen.
+        Metrics m2;
+        State s2;
+        s2.px = 500;
+        s2.py = 400;
+        fitPanel(m2, s2, 400, 300, &t);
+        CHECK(m2.w <= 400 - 8 + 1e-4);
+        CHECK(s2.px >= 0 && s2.px + m2.w <= 400 + 1e-4);
+        const Rect pr = panelRect(m2, s2, t);
+        CHECK(pr.x + pr.w <= 400 + 1e-4);
+        CHECK(pr.y >= 0 && pr.y <= 300);  // the title bar stays reachable
+        // The close button lives in the title bar, so it is clickable too.
+        const Rect cr = closeRect(m2, s2);
+        CHECK(cr.x >= 0 && cr.x + cr.w <= 400 + 1e-4);
+
+        // A window narrower than the minimum panel width pins the panel to the
+        // left edge instead of pushing it off-screen.
+        Metrics m3;
+        State s3;
+        fitPanel(m3, s3, 120, 80, &t);
+        CHECK_NEAR(m3.w, 240, 1e-4);
+        CHECK_NEAR(s3.px, 0, 1e-4);
+        CHECK_NEAR(s3.py, 0, 1e-4);
+
+        // Hostile positions must not turn into NaN geometry.
+        Metrics m4;
+        State s4;
+        s4.px = std::nanf("");
+        s4.py = -50;
+        fitPanel(m4, s4, 800, 600, &t);
+        CHECK(s4.px == s4.px && s4.py == s4.py);  // both finite
+        CHECK(s4.py >= 0);
+        CHECK_NEAR(s4.px, 0, 1e-4);
+
+        // A zero/NaN window size (minimized, or before the first resize) leaves
+        // the panel alone rather than collapsing it.
+        Metrics m5;
+        State s5;
+        s5.px = 30;
+        s5.py = 40;
+        fitPanel(m5, s5, 0, 0, &t);
+        CHECK_NEAR(m5.w, 640, 1e-4);
+        CHECK_NEAR(s5.px, 30, 1e-4);
+        CHECK_NEAR(s5.py, 40, 1e-4);
+        fitPanel(m5, s5, std::nanf(""), std::nanf(""), &t);
+        CHECK_NEAR(m5.w, 640, 1e-4);
+        CHECK_NEAR(s5.px, 30, 1e-4);
+
+        // Shrinking is not one-way: when the window grows again the panel takes
+        // its default width back instead of staying squeezed.
+        Metrics m7;
+        State s7;
+        fitPanel(m7, s7, 300, 400, &t);
+        CHECK_NEAR(m7.w, 292, 1e-4);
+        fitPanel(m7, s7, 1600, 900, &t);
+        CHECK_NEAR(m7.w, 640, 1e-4);
+
+        // Without a tab the height falls back to the title bar plus three rows,
+        // which still keeps the close button on screen.
+        Metrics m6;
+        State s6;
+        s6.py = 5000;
+        fitPanel(m6, s6, 900, 500);
+        CHECK(s6.py >= 0 && s6.py + m6.titleH <= 500 + 1e-4);
+    }
+
     if (gFail == 0) {
         std::printf("ALL MENU TESTS PASSED\n");
         return 0;

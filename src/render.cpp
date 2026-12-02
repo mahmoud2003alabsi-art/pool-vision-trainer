@@ -123,11 +123,11 @@ void drawCircle(Image& img, Vec2 c, double r, Rgb ccol, int thick, bool filled) 
         return;
     }
     // Outline: walk the full circle, stamp "thick" pixels.
-    int steps = static_cast<int>(2 * 3.14159265 * r * 2);
+    int steps = static_cast<int>(2 * kPi * r * 2);
     if (steps < 8) steps = 8;
     int half = thick / 2;
     for (int i = 0; i < steps; ++i) {
-        double ang = i * 2 * 3.14159265358979323846 / steps;
+        double ang = i * 2 * kPi / steps;
         int x = static_cast<int>(c.x + r * std::cos(ang));
         int y = static_cast<int>(c.y + r * std::sin(ang));
         for (int dy = -half; dy <= half; ++dy)

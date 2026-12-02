@@ -91,7 +91,7 @@ static Scene buildScene(double stickDeg, double gapR, bool navyAbove) {
     // cue ball
     disc(px, W, sc.cue.x, sc.cue.y, R, 250, 250, 250);
     // stick: wood shaft with a dark edge, screen angle stickDeg
-    double a = stickDeg * 3.14159265358979323846 / 180.0;
+    double a = stickDeg * kPi / 180.0;
     double dx = std::cos(a), dy = std::sin(a);
     double tipR = R * 1.05 + gapR * R;
     double len = 8.5 * R;
@@ -124,7 +124,7 @@ int main() {
         if (st.found) {
             // aim direction = opposite the shaft: down-left ~135 deg
             double aimDeg = std::atan2(st.dir.y, st.dir.x) * 180.0 /
-                            3.14159265358979323846;
+                            kPi;
             double d = std::fabs(aimDeg - 135.0);
             if (d > 180) d = 360 - d;
             CHECK(d < 15.0);
@@ -162,7 +162,7 @@ int main() {
         CHECK(st.found);
         if (st.found) {
             double aimDeg = std::atan2(st.dir.y, st.dir.x) * 180.0 /
-                            3.14159265358979323846;
+                            kPi;
             double d = std::fabs(aimDeg - 105.0);
             if (d > 180) d = 360 - d;
             CHECK(d < 15.0);
@@ -218,7 +218,7 @@ int main() {
                 put(px, W, x, y, 45, 150, 90);
         Vec2 cue{400, 300};
         disc(px, W, cue.x, cue.y, R, 250, 250, 250);
-        double a = 20.0 * 3.14159265358979323846 / 180.0;
+        double a = 20.0 * kPi / 180.0;
         double dx = std::cos(a), dy = std::sin(a);
         thickLine(px, W, cue.x + dx * R * 1.1, cue.y + dy * R * 1.1,
                   cue.x + dx * R * 10.0, cue.y + dy * R * 10.0, 0.4,
@@ -269,7 +269,7 @@ int main() {
             for (int x = 100; x < 700; ++x) put(px, W, x, y, 45, 150, 90);
         Vec2 cue{122, 406};
         disc(px, W, cue.x, cue.y, R, 250, 250, 250);
-        double a = -30.0 * 3.14159265358979323846 / 180.0;  // shaft up-right
+        double a = -30.0 * kPi / 180.0;  // shaft up-right
         double dx = std::cos(a), dy = std::sin(a);
         thickLine(px, W, cue.x + dx * R * 1.05, cue.y + dy * R * 1.05,
                   cue.x + dx * R * 8.0, cue.y + dy * R * 8.0, 2.0, 150, 105, 60);
@@ -278,7 +278,7 @@ int main() {
         CHECK(st.found);
         if (st.found) {
             double aimDeg = std::atan2(st.dir.y, st.dir.x) * 180.0 /
-                            3.14159265358979323846;
+                            kPi;
             double d = std::fabs(aimDeg - 150.0);
             if (d > 180) d = 360 - d;
             CHECK(d < 15.0);
@@ -292,7 +292,7 @@ int main() {
     {
         Scene sc = buildScene(100.0, 0.0, false);  // shaft down, 8.5R long
         // extend it well past the felt edge (y = 500) and the frame
-        double a = 100.0 * 3.14159265358979323846 / 180.0;
+        double a = 100.0 * kPi / 180.0;
         double dx = std::cos(a), dy = std::sin(a);
         std::vector<uint8_t> px = sc.img.px;
         thickLine(px, 800, sc.cue.x + dx * R * 1.05, sc.cue.y + dy * R * 1.05,
@@ -303,7 +303,7 @@ int main() {
         CHECK(st.found);
         if (st.found) {
             double aimDeg = std::atan2(st.dir.y, st.dir.x) * 180.0 /
-                            3.14159265358979323846;
+                            kPi;
             double d = std::fabs(aimDeg - (-80.0));
             if (d > 180) d = 360 - d;
             CHECK(d < 15.0);
@@ -339,7 +339,7 @@ int main() {
         Vec2 cue{400, 300};
         disc(px, W, cue.x, cue.y, R, 250, 250, 250);
         disc(px, W, cue.x - R * 7.0, cue.y, R, 240, 200, 60);  // yellow 9-ball
-        double a = 20.0 * 3.14159265358979323846 / 180.0;  // shaft down-right
+        double a = 20.0 * kPi / 180.0;  // shaft down-right
         double dx = std::cos(a), dy = std::sin(a);
         thickLine(px, W, cue.x + dx * R * 1.05, cue.y + dy * R * 1.05,
                   cue.x + dx * R * 8.0, cue.y + dy * R * 8.0, 2.0, 150, 105, 60);
@@ -348,7 +348,7 @@ int main() {
         CHECK(st.found);
         if (st.found) {
             double aimDeg = std::atan2(st.dir.y, st.dir.x) * 180.0 /
-                            3.14159265358979323846;
+                            kPi;
             double d = std::fabs(aimDeg - (-160.0));
             if (d > 180) d = 360 - d;
             CHECK(d < 15.0);

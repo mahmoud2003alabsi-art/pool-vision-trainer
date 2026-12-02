@@ -885,7 +885,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             }
         }
         const int R = 6;
-        const double kDisc = static_cast<double>(R * R) * 3.14159265358979323846;
+        const double kDisc = static_cast<double>(R * R) * kPi;
         for (int y = static_cast<int>(field.y0); y < static_cast<int>(field.y1); ++y) {
             for (int x = static_cast<int>(field.x0); x < static_cast<int>(field.x1); ++x) {
                 size_t i = static_cast<size_t>(y) * w + x;
@@ -986,7 +986,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
         // clusters (Pool Club style) inflate the median and made every
         // circle oversize. Flat-table games are all singles, so p25 == median.
         double p25A = areas[areas.size() / 4];
-        ballR = std::sqrt(p25A / 3.14159265358979323846);
+        ballR = std::sqrt(p25A / kPi);
         // Clamp against the table-size expectation (rect/quad width scales
         // the logical ballR) so noise specks and merged blobs cannot drift.
         double scaleW = hasQuad
@@ -1002,7 +1002,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
     // below is expressed against the ball disc area (green path: the disc of
     // the median blob, i.e. exactly the previous behavior).
     double pocketExcl = std::max(pocketExclPre, 3.04 * ballR);
-    double refArea = 3.14159265358979323846 * ballR * ballR;
+    double refArea = kPi * ballR * ballR;
 
     // 6+7. Keep plausible blobs, skip pockets, classify.
     DetectResult res;
@@ -1184,7 +1184,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             Blob cc = src;
             cc.cx = sc.x;
             cc.cy = sc.y;
-            cc.area = static_cast<long>(3.14159265358979323846 * sr * sr);
+            cc.area = static_cast<long>(kPi * sr * sr);
             cc.bbox = Rect{sc.x - sr, sc.y - sr, sc.x + sr, sc.y + sr};
             parts.push_back(cc);
             // Erase a FULL ball radius: a smaller eraser re-finds a
@@ -1216,7 +1216,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             // Real balls never read that dark at blob scale — even the
             // black 8 ball keeps a brighter disk mean.
             double rBlob = std::sqrt(
-                static_cast<double>(c.area) / 3.14159265358979323846);
+                static_cast<double>(c.area) / kPi);
             long vTot = 0;
             double vSum = 0;
             int vx0 = std::max(0, static_cast<int>(c.bbox.x0)),
@@ -1261,7 +1261,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
             // runs on a COPY of the mask: its erasures must not leak into
             // the cue-fallback pass below when the split does not stick.
             double rBlobOk = std::sqrt(
-                static_cast<double>(c.area) / 3.14159265358979323846);
+                static_cast<double>(c.area) / kPi);
             if (rBlobOk > 1.25 * ballR) {
                 std::vector<uint8_t> splitMask = ballish;
                 int maxProbes = std::max(
@@ -1323,7 +1323,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
 
     for (const auto& raw : kept) {
         const auto& b = raw.b;
-        double r = std::sqrt(b.area / 3.14159265358979323846);
+        double r = std::sqrt(b.area / kPi);
         double ir = std::max(1.0, r * 0.85);  // sampling radius inside the disc
         long whiteCnt = 0, blackCnt = 0, colCnt = 0, rimTot = 0, rimCol = 0;
         long litCnt = 0;
@@ -1378,7 +1378,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                 if (c.s > 0.35 && c.v > 0.50) {
                     ++litCnt;
                     // circular mean: accumulate the unit vector
-                    double rad = c.h * 3.14159265358979323846 / 180.0;
+                    double rad = c.h * kPi / 180.0;
                     litX += std::cos(rad);
                     litY += std::sin(rad);
                 }
@@ -1414,7 +1414,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
         // Prefer the lit-pixel circular mean when enough lit pixels exist.
         if (litCnt >= total * 0.10 && litCnt > 4) {
             double lh = std::atan2(litY, litX) * 180.0 /
-                        3.14159265358979323846;
+                        kPi;
             if (lh < 0) lh += 360.0;
             d.hue = lh;
         }
@@ -1629,7 +1629,7 @@ DetectResult detectBalls(const Image& img, const DetectOptions& opt,
                     Detection d;
                     d.px = bestC;
                     d.rPx = ballR;
-                    d.area = 3.14159265358979323846 * ballR * ballR;
+                    d.area = kPi * ballR * ballR;
                     d.whiteRatio = static_cast<double>(wCnt) / tot;
                     d.val = sumV / tot;
                     d.kind = "cue";
@@ -1786,7 +1786,6 @@ bool estimateAimDirPx(const Image& img, Vec2 cuePx, double ballRPx,
     const int w = img.w, h = img.h;
     const double r0 = std::max(2.0, ballRPx * 1.25);
     const double r1 = std::max(r0 + 6.0, ballRPx * 9.0);
-    constexpr double kPi = 3.14159265358979323846;
     auto isWhiteish = [&](double x, double y) {
         int xi = static_cast<int>(x), yi = static_cast<int>(y);
         if (xi < 0 || yi < 0 || xi >= w || yi >= h) return false;
@@ -1836,7 +1835,6 @@ CueStick findCueStick(const Image& img, Vec2 cuePx, double ballRPx,
     CueStick out;
     const int w = img.w, h = img.h;
     if (img.empty() || ballRPx <= 0) return out;
-    constexpr double kPi = 3.14159265358979323846;
     auto stickPx = [&](int x, int y) {
         if (x < 0 || y < 0 || x >= w || y >= h) return false;
         size_t i = static_cast<size_t>(y) * w + x;

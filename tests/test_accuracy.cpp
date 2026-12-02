@@ -104,16 +104,16 @@ int main() {
         // For a straight-in shot the post-contact cue direction should be
         // the original path (rolling continuation dominates tangential 0).
         CHECK_NEAR(std::acos(std::clamp(dep.dot(aim), -1.0, 1.0)) * 180.0 /
-                       3.14159265358979323846,
+                       kPi,
                    0.0, 1e-6);
         // 45-degree cut: departure angle from the ORIGINAL path must equal
         // caromAngleDeg(45) within numerical error.
-        Vec2 aim45{std::cos(3.14159265358979323846 / 4),
-                   std::sin(3.14159265358979323846 / 4)};
+        Vec2 aim45{std::cos(kPi / 4),
+                   std::sin(kPi / 4)};
         Vec2 loc45{1, 0};  // object departs along +X
         Vec2 dep45 = cueDepartureDir(aim45, loc45);
         double ang = std::acos(std::clamp(dep45.dot(aim45), -1.0, 1.0)) *
-                     180.0 / 3.14159265358979323846;
+                     180.0 / kPi;
         CHECK_NEAR(ang, caromAngleDeg(45.0), 0.1);
         (void)t; (void)balls;
     }

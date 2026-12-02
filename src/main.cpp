@@ -28,12 +28,18 @@
 //
 //   pool-trainer version
 #include "pool/advice.hpp"
+#include "pool/hud.hpp"
 #include "pool/jsonw.hpp"
 #include "pool/physics.hpp"
 #include "pool/render.hpp"
 #include "pool/solver.hpp"
 #include "pool/synth.hpp"
 #include "pool/vision.hpp"
+// Platform-free half of the Windows overlay: the settings struct and the
+// pool-overlay.ini serializer/parser. tune --save writes that file, so it has to
+// agree with what the overlay reads - sharing the code is the only way to keep
+// the two from drifting.
+#include "menu_ui.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -49,6 +55,32 @@ namespace fs = std::filesystem;
 
 using namespace pool;
 
+// Single source of truth: CMake passes project(VERSION ...) in, so `version`,
+// the JSON "version" field and a release tag can never disagree again (the
+// string used to be hardcoded in two places).
+#ifndef PV_VERSION
+#define PV_VERSION "0.0.0-unknown"
+#endif
+static const char* const kVersion = PV_VERSION;
+
+// Outside the anonymous namespace so tests/test_main.cpp can link to it: the
+// annotated arrow colours are part of the output, and this one used to read past
+// the end of its own palette.
+Rgb shotColor(int i) {
+    static const Rgb palette[] = {
+        {255, 214, 40},   // amber
+        {255, 140, 30},   // orange
+        {235, 80, 200},   // magenta
+    };
+    constexpr int n = static_cast<int>(sizeof(palette) / sizeof(palette[0]));
+    // Was `palette[i & 3]`: masking a 3-entry array with 3 yields indices 0..3,
+    // so every fourth shot (--top 4 and up, or any i with the low bits set to 3)
+    // read one element PAST the palette. UBSan: "index 3 out of bounds for type
+    // 'Rgb [3]'" - garbage arrow colours, and a read the optimizer is free to
+    // assume never happens.
+    return palette[((i % n) + n) % n];
+}
+
 namespace {
 
 struct Args {
@@ -63,8 +95,9 @@ struct Args {
     double power = -1.0;      // <0 = auto (minimum that pots)
     double contactX = 0, contactY = 0;  // cue contact point, ball-radius units
     double dirDeg = 0;        // manual aim direction (image axes, y down)
-    bool hasDirDeg = false;   // set by --dir; a sentinel value used to hide a
-                              // legitimate --dir -950 behind the "unset" case
+    bool hasDirDeg = false;   // set by --dir, which is range-checked to
+                              // [-360, 360]: an out-of-range value used to be
+                              // taken modulo 360 and aimed somewhere else
     int shotIdx = 1;          // 1-based solver shot index for simulate
     // detection calibration overrides ("edit anything"), shared by every
     // command that runs detection
@@ -72,6 +105,9 @@ struct Args {
     double tolS = -1, tolV = -1;
     bool noStrip = false;
     bool saveIni = false;
+    // tune --save: window title written into pool-overlay.ini (the overlay's
+    // own default). Hardcoding it used to overwrite a saved title.
+    std::string window = "8 Ball Pool";
 };
 
 // Forced table rect (--rect / --felt x0,y0,x1,y1, image pixels): runs
@@ -117,7 +153,8 @@ static const char* const kUsage =
     "                     visible, else the minimum power that pots)\n"
     "  --contact DX,DY    cue contact point in ball-radius units (+Y follow,\n"
     "                     -Y draw, X side english; default 0,0 = stun)\n"
-    "  --dir DEG          manual aim direction in degrees (image axes, y down)\n"
+    "  --dir DEG          manual aim direction in degrees, -360..360\n"
+    "                        (image axes, y down)\n"
     "  --shot N           1-based solver shot to simulate (default 1)\n"
     "  --rect X0,Y0,X1,Y1 force the table rect, in image pixels. Accepted by\n"
     "  --felt X0,Y0,X1,Y1 every command that runs detection (the two are\n"
@@ -128,6 +165,8 @@ static const char* const kUsage =
     "  --tolv V           felt match tolerance V\n"
     "  --no-strip         keep in-game aim lines instead of stripping them\n"
     "  --save             tune: also write pool-overlay.ini into --out\n"
+    "  --window TITLE     tune --save: window title to put in that ini\n"
+    "                     (default \"8 Ball Pool\"; \"auto\" = any pool game)\n"
     "\n"
     "Exit codes: 0 ok, 1 pipeline/detection failure, 2 bad command line.\n";
 
@@ -286,7 +325,10 @@ Args parseArgs(int argc, char** argv) {
             a.contactX = flagRange("--contact DX", v.substr(0, c), -1.0, 1.0);
             a.contactY = flagRange("--contact DY", v.substr(c + 1), -1.0, 1.0);
         } else if (s == "--dir") {
-            a.dirDeg = flagDouble(s, need(s.c_str()));
+            // Range-checked like every other number. -950 (the old "unset"
+            // sentinel) is a real angle modulo 360, so a typo aimed the
+            // simulation 130 degrees off and printed a confident answer for it.
+            a.dirDeg = flagRange(s, need(s.c_str()), -360.0, 360.0);
             a.hasDirDeg = true;
         } else if (s == "--shot")
             a.shotIdx = flagRangeInt(s, need(s.c_str()), 1, 1000);
@@ -308,6 +350,10 @@ Args parseArgs(int argc, char** argv) {
         else if (s == "--tolv") a.tolV = flagRange(s, need(s.c_str()), 0.01, 1.0);
         else if (s == "--no-strip") a.noStrip = true;
         else if (s == "--save") a.saveIni = true;
+        else if (s == "--window") {
+            a.window = need(s.c_str());
+            if (a.window.empty()) usageError("--window must not be empty");
+        }
         else if (s == "demo" || s == "analyze" || s == "version" ||
                  s == "simulate" || s == "tune") a.cmd = s;
         else if (s.size() > 1 && s[0] == '-' && s[1] == '-')
@@ -326,15 +372,6 @@ static void drawArrowPng(Image& img, Vec2 a, Vec2 b, Rgb col, int wdt) {
         Vec2 e{b.x - len * std::cos(ang + sg), b.y - len * std::sin(ang + sg)};
         drawLine(img, b, e, col, wdt);
     }
-}
-
-Rgb shotColor(int i) {
-    static const Rgb palette[3] = {
-        {255, 214, 40},   // amber
-        {255, 140, 30},   // orange
-        {235, 80, 200},   // magenta
-    };
-    return palette[i & 3];
 }
 
 std::string labelFor(const Detection& d) {
@@ -385,7 +422,7 @@ int runPipeline(const Image& img, const TableSpec& table, const std::string& out
               << "  ballR_px=" << det.ballRPx << "\n";
     std::cout << "cue stick: " << (stick.found ? "found" : "not found");
     if (stick.found)
-        std::cout << "  aim_deg=" << std::atan2(stick.dir.y, stick.dir.x) * 180.0 / 3.14159265358979323846
+        std::cout << "  aim_deg=" << std::atan2(stick.dir.y, stick.dir.x) * 180.0 / kPi
                   << "  power=" << stick.power;
     std::cout << "  slider=" << powSlider << "\n";
     std::cout << "detected " << det.balls.size() << " balls:\n";
@@ -606,17 +643,12 @@ int runPipeline(const Image& img, const TableSpec& table, const std::string& out
             drawCircle(ann, toPx(tbl.pockets[e.other].pos), ballPx * 1.1,
                        {255, 255, 0}, 2);
         }
-        // HUD: the recipe in one line near the cue ball.
-        char hud[80];
-        std::snprintf(hud, sizeof(hud), "PWR %2.0f%% PS %2.0f%%",
-                      a.power * 100.0, a.pSuccess * 100.0);
-        std::string spinShort =
-            a.spinLabel.substr(0, a.spinLabel.find(' '));
-        for (auto& ch : spinShort) ch = static_cast<char>(std::toupper(ch));
-        std::string line = hud;
-        // append spin after the power, e.g. "PWR 45% DRAW PS 87%"
-        line.insert(line.find(" PS"), " " + spinShort);
-        drawTextCentered(ann, cuePx2 + Vec2{0, -ballPx - 12}, line.c_str(),
+        // HUD: the recipe in one line near the cue ball, e.g.
+        // "PWR 45% DRAW PS 87%". pool/hud.hpp owns the formatting so it is
+        // covered by a test (and cannot throw: the old find()/insert() pair
+        // raised std::out_of_range as soon as the wording changed).
+        const std::string hud = hudLine(a.power, a.pSuccess, a.spinLabel);
+        drawTextCentered(ann, cuePx2 + Vec2{0, -ballPx - 12}, hud.c_str(),
                          dotCol, 2);
     }
     std::string annPath = (fs::path(outDir) / (baseName + "_annotated.png")).string();
@@ -629,7 +661,7 @@ int runPipeline(const Image& img, const TableSpec& table, const std::string& out
     JsonWriter j;
     j.beginObj()
         .kv("tool", "pool-vision-trainer")
-        .kv("version", "1.0.0")
+        .kv("version", kVersion)
         .beginObj("table")
             .kvNum("w", tbl.w, 1)
             .kvNum("h", tbl.h, 1)
@@ -799,7 +831,15 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
 
     // Pixel <-> logical mapping (identical to the detection shrink).
     Rect f = det.feltRect;
-    f.x0 += 2; f.y0 += 2; f.x1 -= 2; f.y1 -= 2;
+    // The 2px shrink keeps the mapping off the felt border, but a --felt rect
+    // only a few pixels wide would leave it empty and every f.w()/f.h() below
+    // would divide by zero, turning the aim direction (and the whole report)
+    // into NaN.
+    if (f.w() > 4 && f.h() > 4) {
+        f.x0 += 2; f.y0 += 2; f.x1 -= 2; f.y1 -= 2;
+    }
+    if (!(f.w() > 0) || !(f.h() > 0))
+        f = Rect{0, 0, static_cast<double>(img.w), static_cast<double>(img.h)};
     auto toPx = [&](Vec2 l) {
         return Vec2{f.x0 + l.x / tbl.w * f.w(), f.y0 + l.y / tbl.h * f.h()};
     };
@@ -813,8 +853,8 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
     std::string aimSource;
     int targetId = -1;
     bool haveDir = false;
-    if (a.hasDirDeg) {  // was `a.dirDeg > -900`: --dir -950 was silently dropped
-        double rad = a.dirDeg * 3.14159265358979323846 / 180.0;
+    if (a.hasDirDeg) {  // range-checked at parse time (-360..360)
+        double rad = a.dirDeg * kPi / 180.0;
         dirL = toLogicalDir(Vec2{std::cos(rad), std::sin(rad)});
         aimSource = "manual";
         haveDir = true;
@@ -823,6 +863,23 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
         dirL = toLogicalDir(dirL);
         aimSource = "in-game guideline";
         haveDir = true;
+    }
+    if (haveDir) {
+        // The direction came from the player, not from a solved shot, so the
+        // target has to be read off the line itself: minPotPower() with no
+        // target returns the lowest power that pots ANY ball, which for a
+        // guideline aim reported a power for a ball the player is not shooting
+        // at (and pSuccess was then measured on the wrong ball too).
+        int rayIdx = firstBallOnRay(balls, balls[cueIdx].pos, dirL, cueIdx);
+        if (rayIdx >= 0) {
+            targetId = balls[rayIdx].id;
+            aimSource += " -> ball " + std::to_string(targetId);
+        } else {
+            // Say so instead of quoting a power for some other ball: nothing on
+            // this line can be potted, so the answer below is the full-power
+            // outcome of a miss.
+            aimSource += " (no ball directly on this line)";
+        }
     }
     if (!haveDir) {
         Solver solver(tbl, balls, cueIdx, SolverOptions{a.maxRails, 80.0, 0.98});
@@ -871,7 +928,6 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
     SimResult sim = simulate(tbl, balls, cueVel, spinF, spinS);
 
     // ----- console report ---------------------------------------------------
-    constexpr double kPi = 3.14159265358979323846;
     double aimDeg = std::atan2(dirL.y, dirL.x) * 180.0 / kPi;
     std::string contactLbl =
         spinF > 0.25 ? "follow" : (spinF < -0.25 ? "draw" : "stun");
@@ -944,6 +1000,7 @@ int runSimulate(const Image& img, const TableSpec& tableIn,
     JsonWriter j;
     j.beginObj()
         .kv("tool", "pool-vision-trainer")
+        .kv("version", kVersion)  // analyze had this; simulate did not
         .kv("kind", "simulation")
         .beginObj("aim")
             .kv("source", aimSource)
@@ -1047,18 +1104,41 @@ int runTune(const Image& img, const TableSpec& tableIn, const std::string& outDi
             std::fprintf(stderr, "failed to write %s\n", iniPath.c_str());
             return 1;
         }
+        // Written by the overlay's OWN serializer (overlay/menu_ui.hpp is
+        // platform-free), so the trainer cannot drift from the format the
+        // overlay reads. The hand-rolled fprintf that lived here was already
+        // missing `trainer=` and hardcoded `window=` over whatever the user had
+        // saved.
+        mui::Settings st;
+        st.window = a.window;
+        st.tableW = a.tableW;
+        st.tableH = a.tableH;
+        st.rails = a.maxRails;
+        st.shots = std::max(1, std::min(5, a.top));  // the overlay draws 1..5
+        st.fps = 12;
+        st.ballR = a.ballR > 0 ? a.ballR : 0.0;
+        st.feltTolS = dopt.feltTolS;
+        st.feltTolV = dopt.feltTolV;
+        st.stripLines = dopt.stripLines;
+        st.manualRect = g_hasForcedRect;
+        st.rectX0 = fx0;
+        st.rectY0 = fy0;
+        st.rectX1 = fx1;
+        st.rectY1 = fy1;
         std::fprintf(f,
-                     "# pool-overlay.ini - generated by: pool-trainer tune %s --save\n"
-                     "window=8 ball pool\n"
-                     "tableW=%.0f\ntableH=%.0f\nrails=%d\nshots=%d\nfps=12\n"
-                     "guides=1\naimPreview=1\n"
-                     "ballR=%.1f\nfeltTolS=%.2f\nfeltTolV=%.2f\nstripLines=%d\n"
-                     "manualRect=%d\nrectX0=%.4f\nrectY0=%.4f\nrectX1=%.4f\nrectY1=%.4f\n",
-                     baseName.c_str(), a.tableW, a.tableH, a.maxRails, a.top,
-                     a.ballR > 1 ? a.ballR : 0.0, dopt.feltTolS, dopt.feltTolV,
-                     dopt.stripLines ? 1 : 0,
-                     g_hasForcedRect ? 1 : 0, fx0, fy0, fx1, fy1);
-        std::fclose(f);
+                     "# pool-overlay.ini - generated by: pool-trainer tune %s "
+                     "--save\n",
+                     baseName.c_str());
+        const std::string body = mui::iniWrite(st);
+        if (std::fwrite(body.data(), 1, body.size(), f) != body.size()) {
+            std::fclose(f);
+            std::fprintf(stderr, "failed to write %s\n", iniPath.c_str());
+            return 1;
+        }
+        if (std::fclose(f) != 0) {
+            std::fprintf(stderr, "failed to flush %s\n", iniPath.c_str());
+            return 1;
+        }
         std::printf("wrote %s\n", iniPath.c_str());
         // The overlay reads pool-overlay.ini from its own directory; it has no
         // --config flag, so the old hint promised an option that did not exist.
@@ -1071,7 +1151,7 @@ int runMain(int argc, char** argv) {
     Args a = parseArgs(argc, argv);
 
     if (a.cmd == "version") {
-        std::printf("pool-vision-trainer 1.0.0\n");
+        std::printf("pool-vision-trainer %s\n", kVersion);
         return 0;
     }
 
@@ -1164,6 +1244,9 @@ int runMain(int argc, char** argv) {
     return a.cmd.empty() ? (a.in.empty() ? 0 : 2) : 2;
 }
 
+#ifndef PV_NO_MAIN
+// Compiled out for tests/test_main.cpp, which links this translation unit and
+// calls runMain() directly.
 int main(int argc, char** argv) {
     // Last line of defence: a std::filesystem error, a bad_alloc or an
     // exception from a helper that validates its input must produce a message
@@ -1178,3 +1261,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+#endif  // PV_NO_MAIN

@@ -466,6 +466,45 @@ inline std::string iniWrite(const Settings& s) {
     return iniSerialize(es);
 }
 
+// Keep the settings panel inside the overlay window.
+//
+// The overlay is resized to match the game window (SetWindowPos in the frame
+// loop), which can be far narrower than the panel's 640px default, and nothing
+// ever clamped `px`/`py` or `m.w`: on a small capture the tab column and the
+// close button ended up off-screen, so the menu could be opened but neither used
+// nor closed except by the global hotkey. Called once per frame before the
+// hit-testing and the drawing, so both see the same rect.
+//
+// `t` is optional: with it the real panel height is used, without it only the
+// title bar plus three tab rows are guaranteed to stay reachable.
+inline void fitPanel(Metrics& m, State& s, float winW, float winH,
+                     const Tab* t = nullptr) {
+    // A zero/NaN window size (before the first resize, or a minimized capture)
+    // must not poison the panel: leave everything as it is.
+    if (!(winW >= 60.f) || !(winH >= 40.f)) return;
+
+    const float kDefW = 640.f, kMinW = 240.f;  // kMinW: below it rows are unusable
+    float w = kDefW;
+    if (winW - 8.f < w) w = winW - 8.f;  // shrink to fit a narrow capture
+    if (w < kMinW) w = kMinW;
+    // Assigned, not only clamped down: the panel grows back when the game window
+    // does, and a NaN width cannot survive the frame.
+    m.w = w;
+
+    float h = m.titleH + m.pad + 3.f * m.tabRowH;
+    if (t) h = m.panelH(*t);
+    if (!(h > 0.f)) h = m.titleH;
+    if (h > winH) h = winH;   // taller than the window: pin what fits on screen
+
+    // Normalize first: clampf() passes a NaN straight through.
+    if (!(s.px >= 0.f)) s.px = 0.f;
+    if (!(s.py >= 0.f)) s.py = 0.f;
+    const float maxX = winW - m.w > 0.f ? winW - m.w : 0.f;
+    const float maxY = winH - h > 0.f ? winH - h : 0.f;
+    s.px = clampf(s.px, 0.f, maxX);
+    s.py = clampf(s.py, 0.f, maxY);
+}
+
 // Clamp the loaded settings into the ranges the overlay accepts. Kept next to
 // the parser so the CLI clamps and the ini clamps cannot drift apart.
 inline void iniClamp(Settings& s) {

@@ -9,6 +9,11 @@
 
 namespace pool {
 
+// One definition of pi for the whole project. Every translation unit used to
+// carry its own literal (and its own local `constexpr double kPi`), which is
+// how a 8-digit copy in render.cpp survived next to 21-digit ones elsewhere.
+inline constexpr double kPi = 3.14159265358979323846;
+
 struct Vec2 {
     double x = 0, y = 0;
     Vec2() = default;
